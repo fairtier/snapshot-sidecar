@@ -55,7 +55,9 @@ Subcommands:
   auto-save via `AUTOSAVE_INTERVAL`; git backend also runs the sync loop.
 - **`restore`** — Populates the project dir: downloads + extracts the latest
   S3 snapshot, or opens/adopts the git clone (existing local files are never
-  overwritten). Exits 0 if there is nothing to restore (first boot).
+  overwritten; an interrupted adoption — `.git/snapshot-sidecar-adopting`
+  still present, unborn branch, or no index — is resumed on the next run).
+  Exits 0 if there is nothing to restore (first boot).
 
 ## Proto
 

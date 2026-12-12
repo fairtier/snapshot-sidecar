@@ -104,6 +104,12 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 		if err := b.ensureRemote(repo); err != nil {
 			return nil, err
 		}
+		if reason := b.adoptionPending(repo); reason != "" {
+			b.logger.Warn("resuming an adoption that did not complete", "reason", reason)
+			if err := b.finishAdoption(ctx, repo, reason); err != nil {
+				return nil, err
+			}
+		}
 	case errors.Is(err, git.ErrRepositoryNotExists):
 		repo, err = b.adopt(ctx)
 		if err != nil {
@@ -160,6 +166,12 @@ func (b *gitBackend) ensureRemote(repo *git.Repository) error {
 	return nil
 }
 
+// adoptingMarker is created inside .git right after `git init` and removed
+// only once adoption has finished every step. While it exists the adoption is
+// incomplete, and the next open resumes it instead of reading files that were
+// never materialized as the customer's deletions.
+const adoptingMarker = "snapshot-sidecar-adopting"
+
 // adopt turns a plain (possibly non-empty) project directory into a clone of
 // the remote WITHOUT ever discarding a local file:
 //
@@ -169,20 +181,15 @@ func (b *gitBackend) ensureRemote(repo *git.Repository) error {
 //     for the next save — adoption itself never creates divergence.
 //   - remote empty: commit whatever is present (plus a default .gitignore)
 //     and push the initial import.
-func (b *gitBackend) adopt(ctx context.Context) (_ *git.Repository, err error) {
-	ctx, span := tel.tracer.Start(ctx, "git.adopt", trace.WithAttributes(
-		attribute.String("git.branch", b.cfg.GitBranch),
-	))
-	defer func() {
-		recordErr(span, err)
-		span.End()
-	}()
-
+func (b *gitBackend) adopt(ctx context.Context) (*git.Repository, error) {
 	branchRef := plumbing.NewBranchReferenceName(b.cfg.GitBranch)
 
 	repo, err := git.PlainInit(b.cfg.ProjectDir, false, git.WithDefaultBranch(branchRef))
 	if err != nil {
 		return nil, fmt.Errorf("init repository: %w", err)
+	}
+	if err := os.WriteFile(b.markerPath(), nil, 0o644); err != nil {
+		return nil, fmt.Errorf("write adoption marker: %w", err)
 	}
 	if _, err := repo.CreateRemote(&gitconfig.RemoteConfig{
 		Name: defaultRemote,
@@ -190,71 +197,167 @@ func (b *gitBackend) adopt(ctx context.Context) (_ *git.Repository, err error) {
 	}); err != nil {
 		return nil, fmt.Errorf("create remote: %w", err)
 	}
+	if err := b.finishAdoption(ctx, repo, "new"); err != nil {
+		return nil, err
+	}
+	return repo, nil
+}
+
+func (b *gitBackend) markerPath() string {
+	return filepath.Join(b.cfg.ProjectDir, git.GitDirName, adoptingMarker)
+}
+
+// adoptionPending says why an existing repository still needs adoption
+// finished, or "" when it does not:
+//
+//   - "interrupted": the adoption marker is still there.
+//   - "unborn": the branch has no commit (a crash before the marker was
+//     written, or a .git left by a version without the marker).
+//   - "no-index": the branch has a commit but there is no index — a version
+//     without the marker died between pointing the branch and loading the
+//     index. Every completed adoption and every save writes an index.
+func (b *gitBackend) adoptionPending(repo *git.Repository) string {
+	if _, err := os.Lstat(b.markerPath()); err == nil {
+		return "interrupted"
+	}
+	if _, err := repo.Head(); errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return "unborn"
+	}
+	if _, err := os.Lstat(filepath.Join(b.cfg.ProjectDir, git.GitDirName, "index")); errors.Is(err, os.ErrNotExist) {
+		return "no-index"
+	}
+	return ""
+}
+
+// finishAdoption runs (or re-runs) every adoption step after `git init` and
+// removes the marker last. Each step is idempotent and none overwrites a
+// local file, so it is safe to repeat after a crash at any point:
+//
+//   - unborn branch, remote branch exists: point the branch at it.
+//   - unborn branch, no remote branch (empty remote): initial import.
+//   - branch already has a commit: keep it — never move a born branch —
+//     and only reload the index and materialize what is missing.
+func (b *gitBackend) finishAdoption(ctx context.Context, repo *git.Repository, reason string) (err error) {
+	ctx, span := tel.tracer.Start(ctx, "git.adopt", trace.WithAttributes(
+		attribute.String("git.branch", b.cfg.GitBranch),
+		attribute.String("git.adopt.reason", reason),
+	))
+	defer func() {
+		recordErr(span, err)
+		span.End()
+	}()
+
+	branchRef := plumbing.NewBranchReferenceName(b.cfg.GitBranch)
 	// Branch tracking config so plain pulls/pushes resolve.
 	if err := repo.CreateBranch(&gitconfig.Branch{
 		Name:   b.cfg.GitBranch,
 		Remote: defaultRemote,
 		Merge:  branchRef,
 	}); err != nil && !errors.Is(err, git.ErrBranchExists) {
-		return nil, fmt.Errorf("create branch config: %w", err)
+		return fmt.Errorf("create branch config: %w", err)
 	}
 
-	err = b.remoteOp(ctx, "git.fetch", func(ctx context.Context) error {
-		return repo.FetchContext(ctx, &git.FetchOptions{RemoteName: defaultRemote, ClientOptions: b.clientOpts})
-	})
+	if err := b.fetch(ctx, repo); err != nil {
+		return err
+	}
+
+	var target plumbing.Hash
+	headRef, err := repo.Head()
 	switch {
-	case errors.Is(err, transport.ErrEmptyRemoteRepository):
-		span.SetAttributes(attribute.String("git.adopt.mode", "empty-remote"))
-		return repo, b.adoptEmptyRemote(ctx, repo)
-	case err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate):
-		return nil, fmt.Errorf("fetch: %w", err)
+	case err == nil:
+		target = headRef.Hash()
+		span.SetAttributes(attribute.String("git.adopt.mode", "resume"))
+	case errors.Is(err, plumbing.ErrReferenceNotFound):
+		remoteRef, err := repo.Reference(plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch), true)
+		if errors.Is(err, plumbing.ErrReferenceNotFound) {
+			// Empty remote, or remote has refs but not our branch — the same
+			// thing from this branch's point of view.
+			span.SetAttributes(attribute.String("git.adopt.mode", "empty-remote"))
+			if err := b.adoptEmptyRemote(ctx, repo); err != nil {
+				return err
+			}
+			return b.clearMarker()
+		}
+		if err != nil {
+			return fmt.Errorf("resolve remote branch: %w", err)
+		}
+		target = remoteRef.Hash()
+		span.SetAttributes(attribute.String("git.adopt.mode", "existing-remote"))
+		// Point the local branch (and thereby HEAD, set at init) at the
+		// remote commit.
+		if err := repo.Storer.SetReference(plumbing.NewHashReference(branchRef, target)); err != nil {
+			return fmt.Errorf("set branch ref: %w", err)
+		}
+	default:
+		return fmt.Errorf("head: %w", err)
 	}
 
-	remoteRef, err := repo.Reference(plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch), true)
-	if errors.Is(err, plumbing.ErrReferenceNotFound) {
-		// Remote has refs but not our branch — same as an empty remote from
-		// this branch's point of view.
-		span.SetAttributes(attribute.String("git.adopt.mode", "branch-missing"))
-		return repo, b.adoptEmptyRemote(ctx, repo)
-	}
+	commit, err := repo.CommitObject(target)
 	if err != nil {
-		return nil, fmt.Errorf("resolve remote branch: %w", err)
+		return fmt.Errorf("read commit %s: %w", target, err)
 	}
-
-	commit, err := repo.CommitObject(remoteRef.Hash())
-	if err != nil {
-		return nil, fmt.Errorf("read remote commit: %w", err)
-	}
-
-	// Point the local branch (and thereby HEAD, set at init) at the remote
-	// commit, and load its tree into the index. MixedReset leaves the
-	// working tree alone — local files are never overwritten.
-	if err := repo.Storer.SetReference(plumbing.NewHashReference(branchRef, remoteRef.Hash())); err != nil {
-		return nil, fmt.Errorf("set branch ref: %w", err)
-	}
+	// Load the commit's tree into the index. MixedReset leaves the working
+	// tree alone — local files are never overwritten.
 	wt, err := repo.Worktree()
 	if err != nil {
-		return nil, fmt.Errorf("worktree: %w", err)
+		return fmt.Errorf("worktree: %w", err)
 	}
-	if err := wt.Reset(&git.ResetOptions{Mode: git.MixedReset, Commit: remoteRef.Hash()}); err != nil {
-		return nil, fmt.Errorf("reset index: %w", err)
+	if err := wt.Reset(&git.ResetOptions{Mode: git.MixedReset, Commit: target}); err != nil {
+		return fmt.Errorf("reset index: %w", err)
 	}
-
 	written, err := b.materializeMissing(commit)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if err := b.clearMarker(); err != nil {
+		return err
 	}
 
 	span.SetAttributes(
-		attribute.String("git.adopt.mode", "existing-remote"),
 		attribute.Int("git.adopt.files_written", written),
-		attrHash.String(remoteRef.Hash().String()),
+		attrHash.String(target.String()),
 	)
 	b.logger.Info("adopted existing directory",
-		"remote", remoteRef.Hash().String(),
+		"commit", target.String(),
 		"filesWritten", written,
+		"reason", reason,
 	)
-	return repo, nil
+	return nil
+}
+
+func (b *gitBackend) clearMarker() error {
+	if err := os.Remove(b.markerPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove adoption marker: %w", err)
+	}
+	return nil
+}
+
+// fetch fetches origin. Already-up-to-date and an empty remote are not
+// errors: an empty remote (first boot, or a git server recreated without its
+// data) is "nothing to fetch". In the empty case the remote-tracking branch
+// is removed, because the branch it recorded no longer exists — otherwise
+// save would compare against it, report "unchanged" and never push the
+// project back.
+func (b *gitBackend) fetch(ctx context.Context, repo *git.Repository) error {
+	err := b.remoteOp(ctx, "git.fetch", func(ctx context.Context) error {
+		return repo.FetchContext(ctx, &git.FetchOptions{RemoteName: defaultRemote, ClientOptions: b.clientOpts})
+	})
+	switch {
+	case err == nil, errors.Is(err, git.NoErrAlreadyUpToDate):
+		return nil
+	case errors.Is(err, transport.ErrEmptyRemoteRepository):
+		trackRef := plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch)
+		if _, rerr := repo.Reference(trackRef, false); rerr == nil {
+			b.logger.Warn("remote is empty: dropping the stale remote-tracking branch, the next save pushes again",
+				"ref", trackRef.String())
+			if rerr := repo.Storer.RemoveReference(trackRef); rerr != nil {
+				return fmt.Errorf("remove stale %s: %w", trackRef, rerr)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("fetch: %w", err)
+	}
 }
 
 // materializeMissing writes tree files that do not exist on disk yet.
@@ -600,12 +703,11 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 	defer b.busyMu.Unlock()
 
 	// Local err vars: the deferred recorder reads the *returned* error, so an
-	// up-to-date fetch/pull must not leak into it.
-	if ferr := b.remoteOp(ctx, "git.fetch", func(ctx context.Context) error {
-		return b.repo.FetchContext(ctx, &git.FetchOptions{RemoteName: defaultRemote, ClientOptions: b.clientOpts})
-	}); ferr != nil && !errors.Is(ferr, git.NoErrAlreadyUpToDate) {
-		b.setLastError(fmt.Errorf("fetch: %w", ferr))
-		return fmt.Errorf("fetch: %w", ferr)
+	// up-to-date pull must not leak into it. fetch already treats up-to-date
+	// and an empty remote as success.
+	if ferr := b.fetch(ctx, b.repo); ferr != nil {
+		b.setLastError(ferr)
+		return ferr
 	}
 	b.stateMu.Lock()
 	b.state.LastFetch = time.Now().UTC().Format(time.RFC3339)
@@ -614,16 +716,17 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 	state := b.refreshState()
 	span.SetAttributes(attrGitState.String(state))
 	if state == "unborn" {
-		// Never pulled over: fail loudly so the init container does not start
-		// the app on an empty project. Adoption only runs without a .git.
+		// Opening the repository finishes an incomplete adoption, so this
+		// should not happen; if it does, fail loudly so the init container
+		// does not start the app on an empty project. A restart resumes the
+		// adoption.
 		b.stateMu.Lock()
 		remoteHead := b.state.RemoteHead
 		b.stateMu.Unlock()
 		uerr := fmt.Errorf(
-			"local branch %q has no commits but %s/%s is at %s: the clone was never adopted; "+
-				"remove %s and restart to adopt it again (local files are kept)",
-			b.cfg.GitBranch, defaultRemote, b.cfg.GitBranch, remoteHead,
-			filepath.Join(b.cfg.ProjectDir, ".git"))
+			"local branch %q has no commits but %s/%s is at %s: adoption did not complete; "+
+				"restart to resume it",
+			b.cfg.GitBranch, defaultRemote, b.cfg.GitBranch, remoteHead)
 		b.setLastError(uerr)
 		return uerr
 	}
@@ -680,8 +783,8 @@ func (b *gitBackend) classify() (state, head, remote string) {
 	if err != nil {
 		// Unborn local branch. Next to an empty remote there is nothing to
 		// compare yet; next to a remote with commits, adoption never finished
-		// (e.g. its first fetch failed and a retry found the .git it left) and
-		// the working tree is missing the project.
+		// and the working tree is missing the project (opening the repository
+		// normally resumes it — see adoptionPending).
 		if remoteErr == nil {
 			return "unborn", "", remote
 		}

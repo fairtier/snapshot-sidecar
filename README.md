@@ -195,9 +195,10 @@ plain push being rejected *is* the "somebody else changed the data" signal.
   only files missing on disk. Existing local files are never overwritten —
   they become uncommitted modifications for the next save. On an empty remote,
   the directory content is committed and pushed as the initial import.
-  Adoption is resumable: an interrupted one is finished by the next restore
-  (see below). An empty remote is never an error — including one recreated
-  empty next to an adopted volume, which the next save pushes the project to.
+  An adoption this version interrupted is finished by the next restore (see
+  below). An empty remote is never an error — including one recreated empty
+  next to an adopted volume, which the next save pushes the project to. Fetch
+  prunes, so a branch deleted on the remote is pushed again by the next save.
 - **save** (`TriggerSnapshot` / `AUTOSAVE_INTERVAL` / SIGTERM) — commit the
   dirty working tree (`.gitignore`-aware), then plain push. A non-fast-forward
   rejection returns status `remote_changed`; the commit stays local and a later
@@ -219,24 +220,32 @@ remote as JSON:
 rebase/merge the clone manually, then save again), or `unborn` (the local
 branch has no commits while the remote branch has some).
 
-`unborn` means an adoption never finished. **Adoption resumes by itself**:
-`restore` writes `.git/snapshot-sidecar-adopting` right after `git init` and
-removes it only after the last step (branch pointed at the remote commit,
-index loaded, missing files written — or the initial import committed). If
-the marker is still there, the branch has no commit, or the branch has a
-commit but there is no index (a `.git` left by a version without the
-marker), the next `restore` finishes the adoption with the same steps. None
-of them overwrites a local file, and a branch that already has a commit is
-never moved. So a `restore` that ran before the git server answered, or died
+`unborn` means an adoption never finished. `restore` writes
+`.git/snapshot-sidecar-adopting` right after `git init` and removes it only
+after the last step (branch pointed at the remote commit, index loaded,
+missing files written — or the initial import committed). `restore` never
+exits 0 while the marker exists, so the app has not run, and **the next
+`restore` finishes the adoption by itself** with the same steps. None of them
+overwrites a local file, and a branch that already has a commit is never
+moved. So a `restore` that ran before the git server answered, or died
 half-way through writing the files (full disk, eviction), is finished on the
 retry instead of starting the app on a partial tree whose missing files the
-next save would push as deletions. While the adoption cannot proceed (the
-git server is unreachable, a file cannot be written), `restore` keeps
-exiting non-zero.
+next save would push as deletions. While the adoption cannot proceed (the git
+server is unreachable, a file cannot be written), `restore` keeps exiting
+non-zero.
 
-**Manual recovery** is only needed for volumes where an app already ran on an
-incomplete adoption — e.g. a pod that started on an empty project with a
-version before this check. Do **not** just delete `<PROJECT_DIR>/.git` and
+Without the marker, an incomplete adoption is **not** resumed: a `.git` whose
+branch has no commit next to a remote branch, or whose branch has a commit
+but no index, was left by a version that had no marker, and the app may already have run on
+the partial project and written its own files. Finishing the adoption would
+keep those as local modifications, and the next save would push them over the
+customer's project as a fast-forward. `restore` fails with an error that
+names the remote commit and points here. (An unborn branch with no branch on
+the remote has nothing to overwrite: it gets the initial import, as a fresh
+adoption does.)
+
+**Manual recovery** for such a volume — an app may already have run on an
+incomplete adoption. Do **not** just delete `<PROJECT_DIR>/.git` and
 restart: the app has probably created its own scaffold files, adoption keeps
 them as local modifications, and the next save pushes that scaffold over the
 customer's project on the remote. Instead either delete the whole volume and

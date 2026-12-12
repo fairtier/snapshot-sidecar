@@ -105,7 +105,7 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 			return nil, err
 		}
 		if reason := b.adoptionPending(repo); reason != "" {
-			b.logger.Warn("resuming an adoption that did not complete", "reason", reason)
+			b.logger.Warn("adoption did not complete", "reason", reason)
 			if err := b.finishAdoption(ctx, repo, reason); err != nil {
 				return nil, err
 			}
@@ -197,7 +197,7 @@ func (b *gitBackend) adopt(ctx context.Context) (*git.Repository, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("create remote: %w", err)
 	}
-	if err := b.finishAdoption(ctx, repo, "new"); err != nil {
+	if err := b.finishAdoption(ctx, repo, adoptNew); err != nil {
 		return nil, err
 	}
 	return repo, nil
@@ -207,26 +207,59 @@ func (b *gitBackend) markerPath() string {
 	return filepath.Join(b.cfg.ProjectDir, git.GitDirName, adoptingMarker)
 }
 
+// Why finishAdoption runs. Only adoptNew and adoptInterrupted are proof that
+// the app never ran on the incomplete project: the marker exists from right
+// after `git init` until the last step, and restore never exits 0 while it
+// does. adoptUnborn and adoptNoIndex without the marker are volumes left by
+// a version that had no marker — the app may have started on the partial
+// tree and written its own scaffold, which resuming would keep as a local
+// modification and the next save would push over the customer's project.
+const (
+	adoptNew         = "new"
+	adoptInterrupted = "interrupted"
+	adoptUnborn      = "unborn"
+	adoptNoIndex     = "no-index"
+)
+
 // adoptionPending says why an existing repository still needs adoption
 // finished, or "" when it does not:
 //
-//   - "interrupted": the adoption marker is still there.
-//   - "unborn": the branch has no commit (a crash before the marker was
-//     written, or a .git left by a version without the marker).
-//   - "no-index": the branch has a commit but there is no index — a version
-//     without the marker died between pointing the branch and loading the
-//     index. Every completed adoption and every save writes an index.
+//   - adoptInterrupted: the adoption marker is still there.
+//   - adoptUnborn: no marker, and the branch has no commit (a .git left by a
+//     version without the marker, or a crash between `git init` and writing
+//     the marker).
+//   - adoptNoIndex: no marker, and the branch has a commit but there is no
+//     index — a version without the marker died between pointing the branch
+//     and loading the index. Every completed adoption and every save writes
+//     an index.
 func (b *gitBackend) adoptionPending(repo *git.Repository) string {
 	if _, err := os.Lstat(b.markerPath()); err == nil {
-		return "interrupted"
+		return adoptInterrupted
 	}
 	if _, err := repo.Head(); errors.Is(err, plumbing.ErrReferenceNotFound) {
-		return "unborn"
+		return adoptUnborn
 	}
 	if _, err := os.Lstat(filepath.Join(b.cfg.ProjectDir, git.GitDirName, "index")); errors.Is(err, os.ErrNotExist) {
-		return "no-index"
+		return adoptNoIndex
 	}
 	return ""
+}
+
+// errLegacyAdoption is the loud failure for an incomplete adoption without
+// the marker next to a remote branch: finishing it could publish whatever
+// the app wrote, so a human follows the README's manual recovery.
+func (b *gitBackend) errLegacyAdoption(reason, remoteHash string) error {
+	what := "has no commits"
+	if reason == adoptNoIndex {
+		what = "has a commit but no index"
+	}
+	return fmt.Errorf(
+		"local branch %q %s and %s/%s is at %s, with no adoption marker: an earlier version "+
+			"left this adoption incomplete and the app may have run on the partial project; "+
+			"not resuming automatically — follow \"Manual recovery\" in the snapshot-sidecar "+
+			"README (delete the whole volume, or move app-created files aside, then delete %s)",
+		b.cfg.GitBranch, what, defaultRemote, b.cfg.GitBranch, remoteHash,
+		filepath.Join(b.cfg.ProjectDir, git.GitDirName))
 }
 
 // finishAdoption runs (or re-runs) every adoption step after `git init` and
@@ -234,9 +267,13 @@ func (b *gitBackend) adoptionPending(repo *git.Repository) string {
 // local file, so it is safe to repeat after a crash at any point:
 //
 //   - unborn branch, remote branch exists: point the branch at it.
-//   - unborn branch, no remote branch (empty remote): initial import.
+//   - unborn branch, no remote branch (empty remote): initial import. Also
+//     done without the marker — there is no remote project to overwrite.
 //   - branch already has a commit: keep it — never move a born branch —
 //     and only reload the index and materialize what is missing.
+//
+// Without the marker (adoptUnborn next to a remote branch, adoptNoIndex) it
+// refuses with errLegacyAdoption instead.
 func (b *gitBackend) finishAdoption(ctx context.Context, repo *git.Repository, reason string) (err error) {
 	ctx, span := tel.tracer.Start(ctx, "git.adopt", trace.WithAttributes(
 		attribute.String("git.branch", b.cfg.GitBranch),
@@ -265,6 +302,13 @@ func (b *gitBackend) finishAdoption(ctx context.Context, repo *git.Repository, r
 	headRef, err := repo.Head()
 	switch {
 	case err == nil:
+		if reason == adoptNoIndex {
+			remote := "(no remote branch)"
+			if ref, rerr := repo.Reference(plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch), true); rerr == nil {
+				remote = ref.Hash().String()
+			}
+			return b.errLegacyAdoption(reason, remote)
+		}
 		target = headRef.Hash()
 		span.SetAttributes(attribute.String("git.adopt.mode", "resume"))
 	case errors.Is(err, plumbing.ErrReferenceNotFound):
@@ -280,6 +324,9 @@ func (b *gitBackend) finishAdoption(ctx context.Context, repo *git.Repository, r
 		}
 		if err != nil {
 			return fmt.Errorf("resolve remote branch: %w", err)
+		}
+		if reason != adoptNew && reason != adoptInterrupted {
+			return b.errLegacyAdoption(reason, remoteRef.Hash().String())
 		}
 		target = remoteRef.Hash()
 		span.SetAttributes(attribute.String("git.adopt.mode", "existing-remote"))
@@ -332,15 +379,20 @@ func (b *gitBackend) clearMarker() error {
 	return nil
 }
 
-// fetch fetches origin. Already-up-to-date and an empty remote are not
-// errors: an empty remote (first boot, or a git server recreated without its
-// data) is "nothing to fetch". In the empty case the remote-tracking branch
-// is removed, because the branch it recorded no longer exists — otherwise
-// save would compare against it, report "unchanged" and never push the
-// project back.
+// fetch fetches origin with prune. Already-up-to-date and an empty remote are
+// not errors: an empty remote (first boot, or a git server recreated without
+// its data) is "nothing to fetch". A remote-tracking branch whose branch is
+// gone from the remote is removed — by Prune on a remote with other refs, by
+// hand on an empty one (go-git returns before pruning there) — otherwise save
+// would compare against it, report "unchanged" and never push the project
+// back.
 func (b *gitBackend) fetch(ctx context.Context, repo *git.Repository) error {
 	err := b.remoteOp(ctx, "git.fetch", func(ctx context.Context) error {
-		return repo.FetchContext(ctx, &git.FetchOptions{RemoteName: defaultRemote, ClientOptions: b.clientOpts})
+		return repo.FetchContext(ctx, &git.FetchOptions{
+			RemoteName:    defaultRemote,
+			ClientOptions: b.clientOpts,
+			Prune:         true,
+		})
 	})
 	switch {
 	case err == nil, errors.Is(err, git.NoErrAlreadyUpToDate):
@@ -725,7 +777,7 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 		b.stateMu.Unlock()
 		uerr := fmt.Errorf(
 			"local branch %q has no commits but %s/%s is at %s: adoption did not complete; "+
-				"restart to resume it",
+				"restart to resume it, or see \"Manual recovery\" in the snapshot-sidecar README",
 			b.cfg.GitBranch, defaultRemote, b.cfg.GitBranch, remoteHead)
 		b.setLastError(uerr)
 		return uerr

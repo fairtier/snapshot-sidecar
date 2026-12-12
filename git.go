@@ -71,7 +71,7 @@ type gitBackend struct {
 
 // gitSyncState is what GET /debug/sync-status returns.
 type gitSyncState struct {
-	// State: in-sync | dirty | ahead | behind | diverged
+	// State: in-sync | dirty | ahead | behind | diverged | unborn
 	State      string `json:"state"`
 	Head       string `json:"head,omitempty"`
 	RemoteHead string `json:"remoteHead,omitempty"`
@@ -613,6 +613,20 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 
 	state := b.refreshState()
 	span.SetAttributes(attrGitState.String(state))
+	if state == "unborn" {
+		// Never pulled over: fail loudly so the init container does not start
+		// the app on an empty project. Adoption only runs without a .git.
+		b.stateMu.Lock()
+		remoteHead := b.state.RemoteHead
+		b.stateMu.Unlock()
+		uerr := fmt.Errorf(
+			"local branch %q has no commits but %s/%s is at %s: the clone was never adopted; "+
+				"remove %s and restart to adopt it again (local files are kept)",
+			b.cfg.GitBranch, defaultRemote, b.cfg.GitBranch, remoteHead,
+			filepath.Join(b.cfg.ProjectDir, ".git"))
+		b.setLastError(uerr)
+		return uerr
+	}
 	if state != "behind" {
 		// in-sync: nothing to do; dirty/ahead/diverged: hands off — pulling
 		// would need a merge, and merges are a human decision here.
@@ -655,9 +669,23 @@ func (b *gitBackend) refreshState() string {
 }
 
 func (b *gitBackend) classify() (state, head, remote string) {
+	remoteRef, remoteErr := b.repo.Reference(
+		plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch), true,
+	)
+	if remoteErr == nil {
+		remote = remoteRef.Hash().String()
+	}
+
 	headRef, err := b.repo.Head()
 	if err != nil {
-		return "in-sync", "", "" // unborn branch: nothing to compare yet
+		// Unborn local branch. Next to an empty remote there is nothing to
+		// compare yet; next to a remote with commits, adoption never finished
+		// (e.g. its first fetch failed and a retry found the .git it left) and
+		// the working tree is missing the project.
+		if remoteErr == nil {
+			return "unborn", "", remote
+		}
+		return "in-sync", "", ""
 	}
 	head = headRef.Hash().String()
 
@@ -666,16 +694,12 @@ func (b *gitBackend) classify() (state, head, remote string) {
 		state = "dirty"
 	}
 
-	remoteRef, err := b.repo.Reference(
-		plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch), true,
-	)
-	if err != nil {
+	if remoteErr != nil {
 		if state == "" {
 			state = "ahead" // no remote branch: everything local is unpushed
 		}
 		return state, head, ""
 	}
-	remote = remoteRef.Hash().String()
 
 	if state != "" { // dirty trumps ahead/behind for the pull decision
 		return state, head, remote

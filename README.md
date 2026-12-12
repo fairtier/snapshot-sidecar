@@ -213,7 +213,16 @@ remote as JSON:
 `state` is one of `in-sync`, `dirty` (uncommitted local changes), `ahead`
 (unpushed local commits), `behind` (remote commits not yet pulled), or
 `diverged` (both — needs a human: make the remote fast-forwardable, or
-rebase/merge the clone manually, then save again).
+rebase/merge the clone manually, then save again), or `unborn` (the local
+branch has no commits while the remote branch has some).
+
+`unborn` means an adoption never finished: typically the first `restore` ran
+before the git server answered, failed at its fetch, and left a `.git`
+behind; the retry opens that repository and skips adoption. Sync treats it as
+an error, so `restore` exits non-zero and the init container keeps failing
+instead of starting the app on an empty project. To recover, delete
+`<PROJECT_DIR>/.git` (or the whole volume) and restart the pod — adoption runs
+again and never overwrites local files.
 
 ### Example with `buf curl`
 

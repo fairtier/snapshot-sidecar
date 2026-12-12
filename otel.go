@@ -43,7 +43,7 @@ const (
 	attrStatus     = attribute.Key("snapshot.status")      // created | unchanged | busy | remote_changed
 	attrTrigger    = attribute.Key("snapshot.trigger")     // rpc | autosave | shutdown | restore
 	attrSyncResult = attribute.Key("snapshot.sync.result") // up-to-date | pulled | skipped
-	attrGitState   = attribute.Key("snapshot.git.state")   // in-sync | dirty | ahead | behind | diverged
+	attrGitState   = attribute.Key("snapshot.git.state")   // in-sync | dirty | ahead | behind | diverged | unborn
 	attrKey        = attribute.Key("snapshot.key")
 	attrHash       = attribute.Key("snapshot.hash")
 	attrErrorType  = attribute.Key("error.type")
@@ -60,7 +60,7 @@ const (
 // gitStates is the closed set reported by the snapshot.git.state gauge; each
 // is emitted every collection cycle (1 for the current one, 0 for the rest)
 // so dashboards never see a stale series.
-var gitStates = []string{"in-sync", "dirty", "ahead", "behind", "diverged"}
+var gitStates = []string{"in-sync", "dirty", "ahead", "behind", "diverged", "unborn"}
 
 // tel is the process-wide instrument set. Safe to use before (and without)
 // setupOTel — the global providers are no-op until the SDK is installed.

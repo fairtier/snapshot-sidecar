@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	git "github.com/go-git/go-git/v6"
@@ -476,5 +477,48 @@ func TestListSnapshotsMarksUnpushed(t *testing.T) {
 	// the seed is still its ancestor — from this clone's view it is pushed).
 	if got := snaps[1].GetKey(); got != "main@"+shortHash(snaps[1].GetHash()) {
 		t.Errorf("snapshot[1].key = %q, want no unpushed marker", got)
+	}
+}
+
+// ── restore ──────────────────────────────────────────────────────────────────
+
+// TestRestoreFailsOnUnbornBranchNextToSeededRemote reproduces a restore where
+// the git server was not answering yet: the first adoption initialises .git
+// and stops at its fetch. The retry finds a repository, skips adoption, and
+// must not report an empty working tree as in-sync with a remote that has
+// commits.
+func TestRestoreFailsOnUnbornBranchNextToSeededRemote(t *testing.T) {
+	dir := t.TempDir()
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	cfg := testCfg(dir, remote)
+
+	// The remote does not exist yet: adoption stops at the fetch.
+	if _, err := newGitBackend(t.Context(), testLogger(), cfg); err == nil {
+		t.Fatal("newGitBackend succeeded against a missing remote")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Fatalf("expected a half-adopted .git: %v", err)
+	}
+
+	// The remote comes up with content.
+	if _, err := git.PlainInit(remote, true,
+		git.WithDefaultBranch(plumbing.NewBranchReferenceName("main"))); err != nil {
+		t.Fatalf("init bare remote: %v", err)
+	}
+	w := newWriter(t, remote)
+	head := w.commitFiles(map[string]string{"README.md": "# project\n"}, "seed")
+	w.push()
+
+	err := restoreGit(t.Context(), testLogger(), cfg)
+	if err == nil {
+		t.Fatal("restoreGit succeeded with an unborn local branch next to a seeded remote")
+	}
+	if !strings.Contains(err.Error(), head.String()) {
+		t.Errorf("error %q does not name the remote commit %s", err, head)
+	}
+
+	b := mustBackend(t, cfg)
+	if state := b.refreshState(); state != "unborn" {
+		t.Errorf("state = %q, want unborn", state)
 	}
 }

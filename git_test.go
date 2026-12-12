@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	git "github.com/go-git/go-git/v6"
+	gitconfig "github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/object"
 )
@@ -482,43 +483,389 @@ func TestListSnapshotsMarksUnpushed(t *testing.T) {
 
 // ── restore ──────────────────────────────────────────────────────────────────
 
-// TestRestoreFailsOnUnbornBranchNextToSeededRemote reproduces a restore where
-// the git server was not answering yet: the first adoption initialises .git
-// and stops at its fetch. The retry finds a repository, skips adoption, and
-// must not report an empty working tree as in-sync with a remote that has
-// commits.
-func TestRestoreFailsOnUnbornBranchNextToSeededRemote(t *testing.T) {
-	dir := t.TempDir()
-	remote := filepath.Join(t.TempDir(), "remote.git")
-	cfg := testCfg(dir, remote)
-
-	// The remote does not exist yet: adoption stops at the fetch.
+// halfAdopt leaves dir the way a restore leaves it when the git server is not
+// answering yet: adoption initialises .git and stops at its first fetch. The
+// returned remote path does not exist until the test creates it.
+func halfAdopt(t *testing.T, dir string) (cfg envConfig, remote string) {
+	t.Helper()
+	remote = filepath.Join(t.TempDir(), "remote.git")
+	cfg = testCfg(dir, remote)
 	if _, err := newGitBackend(t.Context(), testLogger(), cfg); err == nil {
 		t.Fatal("newGitBackend succeeded against a missing remote")
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		t.Fatalf("expected a half-adopted .git: %v", err)
 	}
+	return cfg, remote
+}
 
-	// The remote comes up with content.
-	if _, err := git.PlainInit(remote, true,
+func initBare(t *testing.T, path string) {
+	t.Helper()
+	if _, err := git.PlainInit(path, true,
 		git.WithDefaultBranch(plumbing.NewBranchReferenceName("main"))); err != nil {
 		t.Fatalf("init bare remote: %v", err)
 	}
+}
+
+func assertNoMarker(t *testing.T, dir string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, ".git", adoptingMarker)); err == nil {
+		t.Error("adoption marker still present after a completed adoption")
+	}
+}
+
+// A retry that finds the unborn .git of a failed first adoption next to a
+// remote with commits finishes the adoption instead of starting the app on
+// an empty project — and keeps the local files.
+func TestRestoreResumesUnbornBranchNextToSeededRemote(t *testing.T) {
+	dir := t.TempDir()
+	cfg, remote := halfAdopt(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "local.txt"), []byte("mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	initBare(t, remote)
 	w := newWriter(t, remote)
 	head := w.commitFiles(map[string]string{"README.md": "# project\n"}, "seed")
 	w.push()
 
-	err := restoreGit(t.Context(), testLogger(), cfg)
-	if err == nil {
-		t.Fatal("restoreGit succeeded with an unborn local branch next to a seeded remote")
+	if err := restoreGit(t.Context(), testLogger(), cfg); err != nil {
+		t.Fatalf("restoreGit: %v", err)
 	}
-	if !strings.Contains(err.Error(), head.String()) {
-		t.Errorf("error %q does not name the remote commit %s", err, head)
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err != nil {
+		t.Errorf("README.md not materialized: %v", err)
 	}
+	if data, err := os.ReadFile(filepath.Join(dir, "local.txt")); err != nil || string(data) != "mine\n" {
+		t.Errorf("local.txt not kept: %q, %v", data, err)
+	}
+	assertNoMarker(t, dir)
 
 	b := mustBackend(t, cfg)
-	if state := b.refreshState(); state != "unborn" {
-		t.Errorf("state = %q, want unborn", state)
+	headRef, err := b.repo.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headRef.Hash() != head {
+		t.Errorf("head = %s, want the remote commit %s", headRef.Hash(), head)
+	}
+	// local.txt is untracked: dirty, committed by the next save — a fast-forward.
+	if state := b.refreshState(); state != "dirty" {
+		t.Errorf("state = %q, want dirty", state)
+	}
+	if status := trigger(t, b); status != "created" {
+		t.Errorf("save = %q, want created", status)
+	}
+}
+
+// While the remote still cannot be reached, a half-adopted volume keeps
+// failing restore: there is nothing to finish the adoption from.
+func TestRestoreFailsOnUnbornBranchWhileRemoteUnreachable(t *testing.T) {
+	dir := t.TempDir()
+	cfg, _ := halfAdopt(t, dir)
+
+	if err := restoreGit(t.Context(), testLogger(), cfg); err == nil {
+		t.Fatal("restoreGit succeeded with an unborn branch and no reachable remote")
+	}
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Head(); err == nil {
+		t.Error("branch has a commit although nothing could be adopted")
+	}
+}
+
+// A half-adopted .git next to a remote that exists but is empty used to
+// fail every restore with "remote repository is empty". The retry now does
+// the initial import.
+func TestRestoreHalfAdoptedNextToEmptyRemote(t *testing.T) {
+	dir := t.TempDir()
+	cfg, remote := halfAdopt(t, dir)
+	if err := os.WriteFile(filepath.Join(dir, "d1.yaml"), []byte("a: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	initBare(t, remote) // exists, no commits
+
+	if err := restoreGit(t.Context(), testLogger(), cfg); err != nil {
+		t.Fatalf("restoreGit: %v", err)
+	}
+	assertNoMarker(t, dir)
+
+	commit, err := git.PlainOpen(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := commit.CommitObject(remoteHead(t, remote))
+	if err != nil {
+		t.Fatalf("initial import not pushed: %v", err)
+	}
+	tree, err := c.Tree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tree.File("d1.yaml"); err != nil {
+		t.Errorf("d1.yaml missing from initial import: %v", err)
+	}
+	if state := mustBackend(t, cfg).refreshState(); state != "in-sync" {
+		t.Errorf("state = %q, want in-sync", state)
+	}
+}
+
+// A fully adopted volume whose git server was recreated empty (volume
+// restored, server not) restores, and the next save pushes the project back
+// instead of comparing against the stale remote-tracking branch.
+func TestRestoreAdoptedVolumeNextToRecreatedEmptyRemote(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	cfg := testCfg(dir, remote)
+	b := mustBackend(t, cfg)
+	if err := os.WriteFile(filepath.Join(dir, "m.sql"), []byte("select 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if status := trigger(t, b); status != "created" {
+		t.Fatalf("save = %q, want created", status)
+	}
+	headRef, err := b.repo.Head()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.RemoveAll(remote); err != nil {
+		t.Fatal(err)
+	}
+	initBare(t, remote)
+
+	if err := restoreGit(t.Context(), testLogger(), cfg); err != nil {
+		t.Fatalf("restoreGit: %v", err)
+	}
+	b = mustBackend(t, cfg)
+	if state := b.refreshState(); state != "ahead" {
+		t.Errorf("state = %q, want ahead", state)
+	}
+	if status := trigger(t, b); status != "created" {
+		t.Fatalf("save = %q, want created", status)
+	}
+	if got := remoteHead(t, remote); got != headRef.Hash() {
+		t.Errorf("remote head = %s, want %s", got, headRef.Hash())
+	}
+	if state := b.refreshState(); state != "in-sync" {
+		t.Errorf("state after save = %q, want in-sync", state)
+	}
+}
+
+// A volume left by a version without the adoption marker, which died after
+// pointing the branch at the remote commit but before loading the index:
+// HEAD has a commit, there is no index, the tree files are missing. It must
+// not be read as the customer deleting every file — and, with no marker to
+// prove the app never ran, not be resumed either: restore fails loudly.
+func TestRestoreRefusesLegacyAdoptionWithoutIndex(t *testing.T) {
+	remote, seedHead := seededRemote(t)
+	dir := t.TempDir()
+	repo, err := git.PlainInit(dir, false,
+		git.WithDefaultBranch(plumbing.NewBranchReferenceName("main")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateRemote(&gitconfig.RemoteConfig{Name: defaultRemote, URLs: []string{remote}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Fetch(&git.FetchOptions{RemoteName: defaultRemote}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Storer.SetReference(
+		plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), seedHead)); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testCfg(dir, remote)
+	err = restoreGit(t.Context(), testLogger(), cfg)
+	if err == nil {
+		t.Fatal("restoreGit resumed a legacy adoption without an index")
+	}
+	if !strings.Contains(err.Error(), "no index") || !strings.Contains(err.Error(), "README") {
+		t.Errorf("error %q should say there is no index and point at the README", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err == nil {
+		t.Error("README.md materialized although the adoption was refused")
+	}
+}
+
+// classify's unborn branch next to a remote without our branch has nothing to
+// compare and reports in-sync (the other in-sync case, head == remote, is
+// covered by the adopt tests).
+func TestClassifyUnbornNextToEmptyRemoteIsInSync(t *testing.T) {
+	dir := t.TempDir()
+	repo, err := git.PlainInit(dir, false,
+		git.WithDefaultBranch(plumbing.NewBranchReferenceName("main")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &gitBackend{logger: testLogger(), cfg: testCfg(dir, bareRemote(t)), repo: repo, wt: wt}
+
+	state, head, remote := b.classify()
+	if state != "in-sync" || head != "" || remote != "" {
+		t.Errorf("classify = (%q, %q, %q), want (in-sync, \"\", \"\")", state, head, remote)
+	}
+}
+
+// TestRestoreResumesInterruptedAdoption reproduces an adoption that dies
+// inside materializeMissing (here: a local file named like a tree directory,
+// standing in for a full disk). The retry must finish the adoption, not
+// report the missing remote files as the customer's deletions.
+func TestRestoreResumesInterruptedAdoption(t *testing.T) {
+	remote := bareRemote(t)
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{
+		"a.txt":        "a\n",
+		"models/m.sql": "select 1\n",
+		"z.txt":        "z\n",
+	}, "seed")
+	w.push()
+
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "models")
+	if err := os.WriteFile(blocker, []byte("in the way\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testCfg(dir, remote)
+
+	if err := restoreGit(t.Context(), testLogger(), cfg); err == nil {
+		t.Fatal("first restore succeeded although materializing models/m.sql must fail")
+	}
+	// Still blocked: the retry resumes, fails again, and does not exit 0 on
+	// a partial tree.
+	if err := restoreGit(t.Context(), testLogger(), cfg); err == nil {
+		t.Fatal("retry restore succeeded on a partial tree")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git", adoptingMarker)); err != nil {
+		t.Errorf("adoption marker gone while adoption is incomplete: %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := restoreGit(t.Context(), testLogger(), cfg); err != nil {
+		t.Fatalf("retry restore: %v", err)
+	}
+	for _, name := range []string{"a.txt", "models/m.sql", "z.txt"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s missing after the resumed adoption: %v", name, err)
+		}
+	}
+	assertNoMarker(t, dir)
+	b := mustBackend(t, cfg)
+	if state := b.refreshState(); state != "in-sync" {
+		t.Errorf("state = %q, want in-sync", state)
+	}
+}
+
+// legacyHalfAdopt leaves dir the way a version without the adoption marker
+// left a restore that failed at its first fetch: .git with origin and an
+// unborn branch, no marker.
+func legacyHalfAdopt(t *testing.T, dir, remote string) {
+	t.Helper()
+	repo, err := git.PlainInit(dir, false,
+		git.WithDefaultBranch(plumbing.NewBranchReferenceName("main")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateRemote(&gitconfig.RemoteConfig{Name: defaultRemote, URLs: []string{remote}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// On a legacy half-adopted volume the app may already have run on the empty
+// project and written its own scaffold. Resuming would keep that scaffold as
+// a local modification and the next save would push it over the customer's
+// project as a fast-forward — so restore must refuse and point at the manual
+// procedure instead, leaving the branch unborn.
+func TestRestoreRefusesLegacyUnbornBranchNextToSeededRemote(t *testing.T) {
+	remote := bareRemote(t)
+	w := newWriter(t, remote)
+	head := w.commitFiles(map[string]string{"rill.yaml": "customer\n"}, "customer project")
+	w.push()
+
+	dir := t.TempDir()
+	legacyHalfAdopt(t, dir, remote)
+	if err := os.WriteFile(filepath.Join(dir, "rill.yaml"), []byte("scaffold\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := restoreGit(t.Context(), testLogger(), testCfg(dir, remote))
+	if err == nil {
+		t.Fatal("restoreGit resumed a legacy half-adopted volume next to a seeded remote")
+	}
+	if !strings.Contains(err.Error(), head.String()) || !strings.Contains(err.Error(), "README") {
+		t.Errorf("error %q should name the remote commit %s and point at the README", err, head)
+	}
+	if got := remoteHead(t, remote); got != head {
+		t.Errorf("remote moved to %s", got)
+	}
+	repo, err := git.PlainOpen(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Head(); err == nil {
+		t.Error("branch was pointed at the remote although the adoption was refused")
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "rill.yaml")); string(data) != "scaffold\n" {
+		t.Errorf("local rill.yaml changed: %q", data)
+	}
+}
+
+// A legacy unborn .git next to an EMPTY remote has no customer project to
+// overwrite: it is finished with the initial import, as a fresh adoption is.
+func TestRestoreLegacyUnbornBranchNextToEmptyRemote(t *testing.T) {
+	remote := bareRemote(t)
+	dir := t.TempDir()
+	legacyHalfAdopt(t, dir, remote)
+	if err := os.WriteFile(filepath.Join(dir, "d1.yaml"), []byte("a: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := restoreGit(t.Context(), testLogger(), testCfg(dir, remote)); err != nil {
+		t.Fatalf("restoreGit: %v", err)
+	}
+	if state := mustBackend(t, testCfg(dir, remote)).refreshState(); state != "in-sync" {
+		t.Errorf("state = %q, want in-sync", state)
+	}
+}
+
+// A branch deleted on a remote that still has other branches must not leave
+// a stale remote-tracking branch behind, or save reports "unchanged" forever
+// and never pushes the project back.
+func TestSyncPrunesDeletedRemoteBranch(t *testing.T) {
+	remote, seedHead := seededRemote(t)
+	dir := t.TempDir()
+	cfg := testCfg(dir, remote)
+	b := mustBackend(t, cfg)
+
+	rrepo, err := git.PlainOpen(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rrepo.Storer.SetReference(
+		plumbing.NewHashReference(plumbing.NewBranchReferenceName("other"), seedHead)); err != nil {
+		t.Fatal(err)
+	}
+	if err := rrepo.Storer.RemoveReference(plumbing.NewBranchReferenceName("main")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.syncOnce(t.Context()); err != nil {
+		t.Fatalf("syncOnce: %v", err)
+	}
+	if state := b.refreshState(); state != "ahead" {
+		t.Errorf("state = %q, want ahead", state)
+	}
+	if status := trigger(t, b); status != "created" {
+		t.Fatalf("save = %q, want created", status)
+	}
+	if got := remoteHead(t, remote); got != seedHead {
+		t.Errorf("remote main = %s, want %s", got, seedHead)
 	}
 }

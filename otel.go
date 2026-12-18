@@ -40,9 +40,9 @@ const scopeName = "github.com/fairtier/snapshot-sidecar"
 // OTel semantic conventions.
 const (
 	attrBackend    = attribute.Key("snapshot.backend")     // s3 | git
-	attrStatus     = attribute.Key("snapshot.status")      // created | unchanged | busy | remote_changed
+	attrStatus     = attribute.Key("snapshot.status")      // created | unchanged | busy | conflict | remote_changed
 	attrTrigger    = attribute.Key("snapshot.trigger")     // rpc | autosave | shutdown | restore
-	attrSyncResult = attribute.Key("snapshot.sync.result") // up-to-date | pulled | skipped
+	attrSyncResult = attribute.Key("snapshot.sync.result") // up-to-date | pulled | rebased | conflict | blocked | skipped
 	attrGitState   = attribute.Key("snapshot.git.state")   // in-sync | dirty | ahead | behind | diverged | unborn
 	attrKey        = attribute.Key("snapshot.key")
 	attrHash       = attribute.Key("snapshot.hash")
@@ -75,6 +75,7 @@ type telemetry struct {
 	restoreDuration metric.Float64Histogram
 	archiveSize     metric.Int64Histogram
 	archiveFiles    metric.Int64Histogram
+	conflicts       metric.Int64Counter
 }
 
 func newTelemetry() *telemetry {
@@ -107,6 +108,13 @@ func newTelemetry() *telemetry {
 		"snapshot.archive.files",
 		metric.WithDescription("Number of entries written into a snapshot archive (s3 backend)."),
 		metric.WithUnit("{file}"),
+	))
+
+	t.conflicts = mustHistogram(t.meter.Int64Counter(
+		"snapshot.git.conflicts",
+		metric.WithDescription("Reconciles where both sides changed the same path (git backend): "+
+			"the local side was pushed to a conflict branch, the remote side kept."),
+		metric.WithUnit("{conflict}"),
 	))
 
 	return t

@@ -3,9 +3,9 @@
 //
 //   - s3 (default): tar.gz snapshots to S3-compatible storage with SHA-256
 //     deduplication and a latest.json marker.
-//   - git: the project directory is a working clone of a remote; save =
-//     commit + plain push, sync = fast-forward pull. Never force, never
-//     auto-merge — see git.go.
+//   - git: the project directory is a working clone of a remote shared with
+//     other writers; save = commit + plain push, sync = fetch and replay
+//     local commits onto a remote that moved. Never force — see git.go.
 //
 // Subcommands:
 //   - serve: Run ConnectRPC sidecar (SnapshotService + gRPC health)

@@ -501,11 +501,22 @@ func TestSaveReportsConflict(t *testing.T) {
 	w.commitFiles(map[string]string{"README.md": "console\n"}, "console save")
 	w.push()
 
-	if status := trigger(t, b); status != "conflict" {
-		t.Fatalf("save = %q, want conflict", status)
+	resp, err := b.save(t.Context())
+	if err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if resp.GetStatus() != "conflict" {
+		t.Fatalf("save = %q, want conflict", resp.GetStatus())
 	}
 	if got := readFile(t, dir, "README.md"); got != "console\n" {
 		t.Errorf("README.md = %q, want the remote version", got)
+	}
+	branch := resp.GetConflictBranch()
+	if !strings.HasPrefix(branch, "conflict/main/") {
+		t.Fatalf("conflict branch = %q", branch)
+	}
+	if got := readRemoteFile(t, remote, branch, "README.md"); got != "app\n" {
+		t.Errorf("README.md on %s = %q, want the local version", branch, got)
 	}
 }
 

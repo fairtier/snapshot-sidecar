@@ -13,10 +13,14 @@ service SnapshotService {
 message TriggerSnapshotRequest {}
 
 message TriggerSnapshotResponse {
-  // "created", "unchanged", or "busy"
+  // "created", "unchanged", "busy", "conflict" or "remote_changed"
+  // (see README, Save status).
   string status = 1;
   string key = 2;
   string hash = 3;
+  // With status "conflict" (git backend): the branch holding this side's
+  // version of the conflicting paths, e.g. "conflict/main/0123456789ab".
+  string conflict_branch = 4;
 }
 
 message ListSnapshotsRequest {}

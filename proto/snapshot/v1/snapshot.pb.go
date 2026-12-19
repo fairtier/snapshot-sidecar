@@ -59,12 +59,16 @@ func (*TriggerSnapshotRequest) Descriptor() ([]byte, []int) {
 
 type TriggerSnapshotResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// "created", "unchanged", or "busy"
-	Status        string `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
-	Key           string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
-	Hash          string `protobuf:"bytes,3,opt,name=hash,proto3" json:"hash,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// "created", "unchanged", "busy", "conflict" or "remote_changed"
+	// (see README, Save status).
+	Status string `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
+	Key    string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	Hash   string `protobuf:"bytes,3,opt,name=hash,proto3" json:"hash,omitempty"`
+	// With status "conflict" (git backend): the branch holding this side's
+	// version of the conflicting paths, e.g. "conflict/main/0123456789ab".
+	ConflictBranch string `protobuf:"bytes,4,opt,name=conflict_branch,json=conflictBranch,proto3" json:"conflict_branch,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *TriggerSnapshotResponse) Reset() {
@@ -114,6 +118,13 @@ func (x *TriggerSnapshotResponse) GetKey() string {
 func (x *TriggerSnapshotResponse) GetHash() string {
 	if x != nil {
 		return x.Hash
+	}
+	return ""
+}
+
+func (x *TriggerSnapshotResponse) GetConflictBranch() string {
+	if x != nil {
+		return x.ConflictBranch
 	}
 	return ""
 }
@@ -263,11 +274,12 @@ var File_snapshot_proto protoreflect.FileDescriptor
 const file_snapshot_proto_rawDesc = "" +
 	"\n" +
 	"\x0esnapshot.proto\x12\vsnapshot.v1\"\x18\n" +
-	"\x16TriggerSnapshotRequest\"W\n" +
+	"\x16TriggerSnapshotRequest\"\x80\x01\n" +
 	"\x17TriggerSnapshotResponse\x12\x16\n" +
 	"\x06status\x18\x01 \x01(\tR\x06status\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x12\n" +
-	"\x04hash\x18\x03 \x01(\tR\x04hash\"\x16\n" +
+	"\x04hash\x18\x03 \x01(\tR\x04hash\x12'\n" +
+	"\x0fconflict_branch\x18\x04 \x01(\tR\x0econflictBranch\"\x16\n" +
 	"\x14ListSnapshotsRequest\"L\n" +
 	"\x15ListSnapshotsResponse\x123\n" +
 	"\tsnapshots\x18\x01 \x03(\v2\x15.snapshot.v1.SnapshotR\tsnapshots\"N\n" +

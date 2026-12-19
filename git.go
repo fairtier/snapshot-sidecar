@@ -691,12 +691,12 @@ func (b *gitBackend) save(ctx context.Context) (resp *snapshotv1.TriggerSnapshot
 		return &snapshotv1.TriggerSnapshotResponse{Status: "unchanged", Hash: hash}, nil
 	}
 
-	status := "created"
+	status, conflictBranch := "created", ""
 	err = b.pushBranch(ctx)
 	if err != nil && isNonFastForward(err) {
 		span.AddEvent("push rejected: non-fast-forward, reconciling with the remote")
 		b.logger.Info("push rejected: remote changed, reconciling")
-		status, err = b.saveReconcile(ctx)
+		status, conflictBranch, err = b.saveReconcile(ctx)
 	}
 	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return nil, fmt.Errorf("push: %w", err)
@@ -715,30 +715,31 @@ func (b *gitBackend) save(ctx context.Context) (resp *snapshotv1.TriggerSnapshot
 		b.stateMu.Unlock()
 		b.logger.Info("saved", "key", key, "status", status)
 	}
-	return &snapshotv1.TriggerSnapshotResponse{Status: status, Key: key, Hash: hash}, nil
+	return &snapshotv1.TriggerSnapshotResponse{Status: status, Key: key, Hash: hash, ConflictBranch: conflictBranch}, nil
 }
 
 // saveReconcile is save's answer to a rejected push: fetch, reconcile, and
-// map the outcome onto a save status.
-func (b *gitBackend) saveReconcile(ctx context.Context) (string, error) {
+// map the outcome onto a save status, plus the conflict branch for
+// "conflict".
+func (b *gitBackend) saveReconcile(ctx context.Context) (string, string, error) {
 	if err := b.fetch(ctx, b.repo); err != nil {
-		return "", err
+		return "", "", err
 	}
 	res, err := b.reconcile(ctx)
 	switch {
 	case errors.Is(err, errIndexLocked):
-		return "busy", nil
+		return "busy", "", nil
 	case isBlocked(err):
 		b.setLastError(err)
-		return "remote_changed", nil
+		return "remote_changed", "", nil
 	case err != nil:
-		return "", err
+		return "", "", err
 	case !res.Pushed:
-		return "remote_changed", nil
+		return "remote_changed", "", nil
 	case res.Conflict != nil:
-		return "conflict", nil
+		return "conflict", res.Conflict.Branch, nil
 	default:
-		return "created", nil
+		return "created", "", nil
 	}
 }
 

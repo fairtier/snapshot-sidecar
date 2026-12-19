@@ -1211,3 +1211,122 @@ func TestResumedCheckoutAcceptsPlacedFile(t *testing.T) {
 		t.Errorf("lastPreserved = %+v, want none", p)
 	}
 }
+
+// Ignore rules apply below subdirectories too, nested .gitignore files
+// included: an ignored file in the way is moved aside, not a writer's
+// endless block.
+func TestIgnoredFileInSubdirectories(t *testing.T) {
+	remote, _ := seededRemote(t)
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"sub/.gitignore": "local.txt\n"}, "nested ignore")
+	w.push()
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	writeFile(t, dir, "x/y/c.db", "duckdb\n")    // root *.db, two levels down
+	writeFile(t, dir, "sub/local.txt", "mine\n") // nested .gitignore
+
+	for _, name := range []string{"x/y/c.db", "sub/local.txt"} {
+		ok, err := b.allIgnored(name, false, nil)
+		if err != nil || !ok {
+			t.Fatalf("allIgnored(%s) = %v, %v; want true", name, ok, err)
+		}
+	}
+	if ok, err := b.allIgnored("sub/other.txt", false, nil); err != nil || ok {
+		t.Fatalf("allIgnored(sub/other.txt) = %v, %v; want false", ok, err)
+	}
+
+	commitForced(t, w, "x/y/c.db", "from the API\n")
+	commitForced(t, w, "sub/local.txt", "from the API\n")
+	if got := mustSync(t, b); got != "pulled" {
+		t.Fatalf("sync = %q, want pulled (lastError %q)", got, b.state.LastError)
+	}
+	if got := readFile(t, dir, "x/y/c.db"); got != "from the API\n" {
+		t.Errorf("x/y/c.db = %q", got)
+	}
+}
+
+// A checkout that died half-way must not be committed as the app's edit: a
+// later remote revert of a path it had already written stays reverted.
+func TestHalfDoneCheckoutIsRolledBackBeforeCommitting(t *testing.T) {
+	remote, _ := seededRemote(t)
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"a.yaml": "base\n"}, "base")
+	w.push()
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	local := localHead(t, b)
+
+	r1 := w.commitFiles(map[string]string{"a.yaml": "v1\n", "b.yaml": "b\n"}, "R1")
+	w.push()
+	// The checkout L→R1 wrote a.yaml and died; the app also moved a tracked
+	// file aside mid-judgement... (only a.yaml here).
+	if err := b.fetch(t.Context(), b.repo); err != nil {
+		t.Fatal(err)
+	}
+	a := b.newAside()
+	if err := b.writePendingCheckout(pendingCheckout{From: local.String(), To: r1.String(), Preserved: filepath.ToSlash(a.dir())}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "a.yaml", "v1\n")
+
+	// The console then reverts a.yaml.
+	w.commitFiles(map[string]string{"a.yaml": "base\n"}, "R2: revert")
+	w.push()
+
+	b2 := mustBackend(t, writerCfg(dir, remote)) // restart
+	if got := mustSync(t, b2); got != "pulled" {
+		t.Fatalf("sync = %q, want pulled (lastError %q)", got, b2.state.LastError)
+	}
+	if got := readRemoteFile(t, remote, "main", "a.yaml"); got != "base\n" {
+		t.Errorf("a.yaml on main = %q, want the revert kept", got)
+	}
+	if got := readFile(t, dir, "a.yaml"); got != "base\n" {
+		t.Errorf("a.yaml on disk = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git", checkoutFile)); err == nil {
+		t.Error("pending checkout record left behind")
+	}
+}
+
+// A tracked file a dying checkout had moved aside (it may be the app's
+// edit) is put back before anything commits.
+func TestHalfDoneCheckoutPutsMovedFileBack(t *testing.T) {
+	remote, _ := seededRemote(t)
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"a.yaml": "base\n"}, "base")
+	w.push()
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	local := localHead(t, b)
+	r1 := w.commitFiles(map[string]string{"a.yaml": "v1\n"}, "R1")
+	w.push()
+	if err := b.fetch(t.Context(), b.repo); err != nil {
+		t.Fatal(err)
+	}
+
+	a := b.newAside()
+	if err := b.writePendingCheckout(pendingCheckout{From: local.String(), To: r1.String(), Preserved: filepath.ToSlash(a.dir())}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "a.yaml", "app edit\n")
+	if _, err := a.move(filepath.Join(dir, "a.yaml"), "a.yaml"); err != nil {
+		t.Fatal(err)
+	}
+
+	b2 := mustBackend(t, writerCfg(dir, remote))
+	if err := b2.finishPendingCheckout(); err != nil {
+		t.Fatalf("finishPendingCheckout: %v", err)
+	}
+	if got := readFile(t, dir, "a.yaml"); got != "app edit\n" {
+		t.Fatalf("a.yaml = %q, want the moved edit back", got)
+	}
+	if got := mustSync(t, b2); got != "conflict" {
+		t.Fatalf("sync = %q, want conflict", got)
+	}
+	b2.stateMu.Lock()
+	c := b2.state.LastConflict
+	b2.stateMu.Unlock()
+	if got := readRemoteFile(t, remote, c.Branch, "a.yaml"); got != "app edit\n" {
+		t.Errorf("a.yaml on %s = %q", c.Branch, got)
+	}
+}

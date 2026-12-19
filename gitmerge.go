@@ -233,6 +233,17 @@ func (b *gitBackend) reconcile(ctx context.Context) (res reconcileResult, err er
 		return reconcileResult{Result: "blocked", Head: local.Hash}, err
 	}
 	a := b.newAside()
+	// Recorded before the first write: if this checkout stops half-way, the
+	// paths it wrote hold the remote's version while the branch is still at
+	// the local head, and a writer's next commit would take them for its own
+	// edits (undoing a later remote revert of them). finishPendingCheckout
+	// rolls them back first.
+	if err := b.writePendingCheckout(pendingCheckout{
+		From: local.Hash.String(), To: target.String(), Preserved: filepath.ToSlash(a.dir()),
+	}); err != nil {
+		release()
+		return reconcileResult{Result: "blocked", Head: local.Hash}, errBlocked{err}
+	}
 	err = b.checkout(localTree, targetTree, a)
 	a.done()
 	b.recordPreserved(a)
@@ -249,6 +260,9 @@ func (b *gitBackend) reconcile(ctx context.Context) (res reconcileResult, err er
 	err = b.wt.Reset(&git.ResetOptions{Mode: git.MixedReset, Commit: target})
 	if err == nil {
 		err = b.expectRef(plumbing.HEAD, target)
+	}
+	if err == nil {
+		b.clearPendingCheckout()
 	}
 	release()
 	if err != nil {
@@ -756,16 +770,8 @@ func (b *gitBackend) checkout(from, to flatTree, a *aside) error {
 
 	if b.keepsLocal() {
 		for _, p := range paths {
-			old, tracked := from[p]
-			if !tracked {
-				continue
-			}
-			ok, err := b.holdsEither(b.diskPath(p), &old, changes[p])
-			if err != nil {
+			if err := b.precheck(p, from, changes[p]); err != nil {
 				return err
-			}
-			if !ok {
-				return errWorktreeChanged{path: p}
 			}
 		}
 	}
@@ -880,7 +886,10 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 		}
 		expected, err := b.holdsEither(moved, old, want)
 		if err != nil {
-			return err // the file stays preserved
+			if placeNoReplace(moved, target) == nil {
+				a.discard("", p)
+			} // else it stays preserved, and recorded
+			return err
 		}
 		switch {
 		case expected:
@@ -912,6 +921,65 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 	return nil
 }
 
+// precheck is the writer's (and restore's) check before a checkout writes
+// anything: p must hold its old or new version, and nothing local that a
+// commit would take may stand where the new version goes. Ignored content in
+// the way is fine (it is moved aside later); anything else stops the
+// checkout untouched, to be committed and replayed on the next tick.
+func (b *gitBackend) precheck(p string, from flatTree, want *treeEntry) error {
+	if old, tracked := from[p]; tracked {
+		ok, err := b.holdsEither(b.diskPath(p), &old, want)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errWorktreeChanged{path: p}
+		}
+		return nil
+	}
+	if want == nil {
+		return nil
+	}
+	// An added path: check what is at it, or at a parent where the new tree
+	// needs a directory.
+	parts := strings.Split(p, "/")
+	for i := 1; i <= len(parts); i++ {
+		d := strings.Join(parts[:i], "/")
+		fi, err := os.Lstat(b.diskPath(d))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", d, err)
+		}
+		if i < len(parts) && fi.IsDir() {
+			continue
+		}
+		if i < len(parts) {
+			if _, tracked := from[d]; tracked {
+				return nil // a tracked file this checkout deletes (checked on its own)
+			}
+		}
+		if i == len(parts) && !fi.IsDir() {
+			if done, err := b.holds(b.diskPath(d), want); err != nil || done {
+				return err
+			}
+		}
+		if fi.IsDir() && !holdsFiles(b.diskPath(d)) {
+			return nil
+		}
+		ignored, err := b.allIgnored(d, fi.IsDir(), from)
+		if err != nil {
+			return err
+		}
+		if !ignored {
+			return errWorktreeChanged{path: d}
+		}
+		return nil
+	}
+	return nil
+}
+
 // obstruction handles untracked content at p that the new tree needs the
 // space of. Empty directories are removed. Ignored content, and anything on
 // a reader, is moved aside. A writer — and restore, which may run on a
@@ -928,7 +996,7 @@ func (b *gitBackend) obstruction(p string, isDir bool, a *aside) error {
 		return nil
 	}
 	if b.keepsLocal() {
-		ignored, err := b.allIgnored(p, isDir)
+		ignored, err := b.allIgnored(p, isDir, nil)
 		if err != nil {
 			return err
 		}
@@ -943,11 +1011,16 @@ func (b *gitBackend) obstruction(p string, isDir bool, a *aside) error {
 // allIgnored says whether p — every file in it, for a directory — is
 // ignored by the project's .gitignore files, evaluated per directory as git
 // does (a file below an excluded directory is ignored whatever else says).
-func (b *gitBackend) allIgnored(p string, isDir bool) (bool, error) {
+//
+// Files tracked in skip count as fine: a checkout deletes them and checks
+// each on its own.
+func (b *gitBackend) allIgnored(p string, isDir bool, skip flatTree) (bool, error) {
 	scopes := map[string]*gitignore.Scope{}
 	ignored := func(rel string, dir bool) (bool, error) {
 		parts := strings.Split(rel, "/")
-		scope, err := b.ignoreScope(parts[:len(parts)-1], scopes)
+		// Clipped: go-git appends ".gitignore" to the directory path it is
+		// given, which would otherwise overwrite the rest of parts.
+		scope, err := b.ignoreScope(slices.Clip(parts[:len(parts)-1]), scopes)
 		if err != nil {
 			return false, err
 		}
@@ -964,6 +1037,9 @@ func (b *gitBackend) allIgnored(p string, isDir bool) (bool, error) {
 		rel, err := filepath.Rel(b.cfg.ProjectDir, path)
 		if err != nil {
 			return err
+		}
+		if _, tracked := skip[filepath.ToSlash(rel)]; tracked && !d.IsDir() {
+			return nil
 		}
 		ok, err := ignored(filepath.ToSlash(rel), d.IsDir())
 		if err != nil {
@@ -987,6 +1063,7 @@ func (b *gitBackend) allIgnored(p string, isDir bool) (bool, error) {
 // ignoreScope returns the gitignore scope of the directory dir (path
 // components from the project root), reading each .gitignore on the way.
 func (b *gitBackend) ignoreScope(dir []string, cache map[string]*gitignore.Scope) (*gitignore.Scope, error) {
+	dir = slices.Clone(dir) // kept by Descend's closure and by the patterns
 	key := strings.Join(dir, "/")
 	if s, ok := cache[key]; ok {
 		return s, nil
@@ -1185,7 +1262,7 @@ func (b *gitBackend) recordConflict(c *gitConflict) {
 	b.stateMu.Unlock()
 	data, err := json.Marshal(c)
 	if err == nil {
-		err = os.WriteFile(filepath.Join(b.cfg.ProjectDir, git.GitDirName, conflictFile), data, 0o644)
+		err = b.writeGitFile(conflictFile, data)
 	}
 	if err != nil {
 		b.logger.Warn("could not persist the conflict record", "err", err)
@@ -1194,34 +1271,42 @@ func (b *gitBackend) recordConflict(c *gitConflict) {
 		"branch", c.Branch, "paths", strings.Join(c.Paths, ","))
 }
 
-// recordPreserved publishes and persists what checkout a keeps preserved
-// (or, once it keeps nothing, the record from before it), so the record
-// outlives the process — restore's in particular.
+// recordPreserved publishes and persists what checkout a keeps preserved.
+// The persisted record is a log, one entry per checkout that kept anything
+// (the most recent maxPreservedLog), so an earlier preserved directory never
+// drops out of it; lastPreserved in /debug/sync-status is its last entry.
 func (b *gitBackend) recordPreserved(a *aside) {
-	rec := a.prev
-	if len(a.paths) > 0 {
+	dir := filepath.ToSlash(a.dir())
+	b.stateMu.Lock()
+	i := slices.IndexFunc(b.preservedLog, func(p gitPreserved) bool { return p.Dir == dir })
+	switch {
+	case len(a.paths) == 0 && i < 0:
+		b.stateMu.Unlock()
+		return
+	case len(a.paths) == 0:
+		b.preservedLog = slices.Delete(b.preservedLog, i, i+1)
+	default:
 		paths := slices.Clone(a.paths)
 		sort.Strings(paths)
-		rec = &gitPreserved{
-			At:    time.Now().UTC().Format(time.RFC3339),
-			Dir:   filepath.ToSlash(a.dir()),
-			Paths: paths,
+		entry := gitPreserved{At: time.Now().UTC().Format(time.RFC3339), Dir: dir, Paths: paths}
+		if i >= 0 {
+			b.preservedLog[i] = entry
+		} else {
+			b.preservedLog = append(b.preservedLog, entry)
+		}
+		if n := len(b.preservedLog); n > maxPreservedLog {
+			b.preservedLog = slices.Delete(b.preservedLog, 0, n-maxPreservedLog)
 		}
 	}
-	b.stateMu.Lock()
-	b.state.LastPreserved = rec
+	b.state.LastPreserved = nil
+	if n := len(b.preservedLog); n > 0 {
+		last := b.preservedLog[n-1]
+		b.state.LastPreserved = &last
+	}
+	data, err := json.Marshal(b.preservedLog)
 	b.stateMu.Unlock()
-	file := filepath.Join(b.cfg.ProjectDir, git.GitDirName, preservedFile)
-	var err error
-	if rec == nil {
-		if err = os.Remove(file); errors.Is(err, fs.ErrNotExist) {
-			err = nil
-		}
-	} else {
-		var data []byte
-		if data, err = json.Marshal(rec); err == nil {
-			err = os.WriteFile(file, data, 0o644)
-		}
+	if err == nil {
+		err = b.writeGitFile(preservedFile, data)
 	}
 	if err != nil {
 		b.logger.Warn("could not persist the preserved record", "err", err)
@@ -1250,18 +1335,179 @@ func (b *gitBackend) cleanTmp() {
 	_ = os.RemoveAll(filepath.Join(b.cfg.ProjectDir, git.GitDirName, checkoutTmpDir))
 }
 
-// preservedFile, inside .git, keeps lastPreserved across restarts.
+// preservedFile, inside .git, keeps the preserved log across restarts.
 const preservedFile = "snapshot-sidecar-preserved.json"
+
+// maxPreservedLog bounds the preserved log; the directories themselves stay.
+const maxPreservedLog = 100
 
 func (b *gitBackend) loadPreserved() {
 	data, err := os.ReadFile(filepath.Join(b.cfg.ProjectDir, git.GitDirName, preservedFile))
 	if err != nil {
 		return
 	}
-	var p gitPreserved
-	if json.Unmarshal(data, &p) == nil {
-		b.state.LastPreserved = &p
+	var log []gitPreserved
+	if err := json.Unmarshal(data, &log); err != nil {
+		b.logger.Warn("unreadable preserved record, starting a new one", "err", err)
+		return
 	}
+	b.preservedLog = log
+	if n := len(log); n > 0 {
+		last := log[n-1]
+		b.state.LastPreserved = &last
+	}
+}
+
+// writeGitFile writes a sidecar record inside .git through a temp file and a
+// rename, so a crash never leaves half a record.
+func (b *gitBackend) writeGitFile(name string, data []byte) error {
+	tmpDir := filepath.Join(b.cfg.ProjectDir, git.GitDirName, checkoutTmpDir)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(tmpDir, "record-*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if serr := f.Sync(); err == nil {
+		err = serr
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(f.Name(), 0o644)
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), filepath.Join(b.cfg.ProjectDir, git.GitDirName, name))
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
+}
+
+// ── pending checkout ─────────────────────────────────────────────────────────
+
+// checkoutFile, inside .git, exists while a checkout is under way: from the
+// first write in the working tree until the branch has moved.
+const checkoutFile = "snapshot-sidecar-checkout.json"
+
+type pendingCheckout struct {
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Preserved string `json:"preserved"` // the checkout's preserved directory
+}
+
+func (b *gitBackend) writePendingCheckout(p pendingCheckout) error {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return b.writeGitFile(checkoutFile, data)
+}
+
+func (b *gitBackend) clearPendingCheckout() {
+	if err := os.Remove(filepath.Join(b.cfg.ProjectDir, git.GitDirName, checkoutFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		b.logger.Warn("could not clear the pending checkout record", "err", err)
+	}
+}
+
+// finishPendingCheckout rolls back a checkout that stopped half-way (or died)
+// before the branch moved, so that nothing it wrote is taken for a local
+// edit. Runs before anything commits. A path that holds the new version goes
+// back to the old one; a tracked path that is missing because the checkout
+// moved it aside gets the moved copy back (it may be the app's edit). Paths
+// holding anything else are the app's and stay as they are.
+func (b *gitBackend) finishPendingCheckout() error {
+	data, err := os.ReadFile(filepath.Join(b.cfg.ProjectDir, git.GitDirName, checkoutFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var p pendingCheckout
+	if err := json.Unmarshal(data, &p); err != nil {
+		b.logger.Warn("unreadable pending checkout record, dropping it", "err", err)
+		b.clearPendingCheckout()
+		return nil
+	}
+	head, err := b.repo.Head()
+	if err != nil || head.Hash().String() != p.From {
+		// The branch moved after all (the record outlived a finished
+		// checkout), or history changed: nothing to roll back.
+		b.clearPendingCheckout()
+		return nil //nolint:nilerr // no head: nothing a rollback could restore
+	}
+	fromC, err := b.repo.CommitObject(plumbing.NewHash(p.From))
+	if err != nil {
+		return fmt.Errorf("pending checkout: %w", err)
+	}
+	toC, err := b.repo.CommitObject(plumbing.NewHash(p.To))
+	if err != nil {
+		return fmt.Errorf("pending checkout: %w", err)
+	}
+	oldTree, err := flattenCommit(fromC)
+	if err != nil {
+		return err
+	}
+	newTree, err := flattenCommit(toC)
+	if err != nil {
+		return err
+	}
+
+	back, undo := flatTree{}, flatTree{}
+	for path := range diffTrees(oldTree, newTree) {
+		var want *treeEntry
+		if e, ok := newTree[path]; ok {
+			want = &e
+		}
+		old, hadOld := oldTree[path]
+		abs := b.diskPath(path)
+		if _, err := os.Lstat(abs); errors.Is(err, fs.ErrNotExist) && hadOld {
+			moved := filepath.Join(b.cfg.ProjectDir, filepath.FromSlash(p.Preserved), filepath.FromSlash(path))
+			if _, err := os.Lstat(moved); err == nil {
+				if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+					return err
+				}
+				if err := placeNoReplace(moved, abs); err != nil && !errors.Is(err, fs.ErrExist) {
+					return fmt.Errorf("put %s back: %w", path, err)
+				}
+				continue
+			}
+		}
+		done, err := b.holds(abs, want)
+		if err != nil {
+			return err
+		}
+		if !done {
+			continue // the old version, or the app's own content
+		}
+		if want != nil {
+			back[path] = *want
+		}
+		if hadOld {
+			undo[path] = old
+		}
+	}
+	if len(back) > 0 || len(undo) > 0 {
+		b.logger.Warn("rolling back a checkout that did not finish", "from", p.To, "to", p.From)
+		a := b.newAside()
+		err := b.checkout(back, undo, a)
+		a.done()
+		b.recordPreserved(a)
+		if err != nil {
+			var changed errWorktreeChanged
+			if !errors.As(err, &changed) {
+				err = errBlocked{fmt.Errorf("roll back the unfinished checkout: %w", err)}
+			}
+			return err
+		}
+	}
+	b.clearPendingCheckout()
+	return nil
 }
 
 func (b *gitBackend) loadConflict() {

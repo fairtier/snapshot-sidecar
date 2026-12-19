@@ -257,10 +257,19 @@ remote moved:
    **conflict**: see [Conflict rule](#conflict-rule).
 3. Take `.git/index.lock`, then move the working tree from the old head to
    the new one, touching only the paths that differ.
-   - A writer first checks every tracked path to still hold its old (or
-     already its new) version. If one holds anything else, the app is
-     editing it right now: the sync stops before writing anything, with
-     result `blocked`, and the next tick commits that edit and tries again.
+   - A writer (and `restore`) first checks every tracked path to still hold
+     its old (or already its new) version, and every added path to be free
+     of anything a commit would take (a non-ignored file, at the path or
+     where the new tree needs a directory). If not, the app is editing right
+     now: the sync stops before writing anything, with result `blocked`, and
+     the next tick commits that work and tries again.
+   - `.git/snapshot-sidecar-checkout.json` records the checkout from its first
+     write until the branch has moved. If the checkout stops half-way or the
+     process dies, the next save, sync or restore first **rolls it back**
+     (paths holding the new version get the old one again; a tracked file it
+     had moved aside is put back) before anything is committed — otherwise a
+     writer would commit the half-written remote version as its own edit,
+     and undo a later remote revert of it.
    - Each path is then replaced on its own. The new version is written to a
      temp file inside `.git` first. Whatever is at the path is then renamed
      into this checkout's preserved directory (below) and judged there, where
@@ -278,8 +287,9 @@ remote moved:
      new tree adds, ignored files left in a directory that becomes a file —
      is **moved aside** into `.git/snapshot-sidecar-preserved/<timestamp>/`
      rather than blocking the sync forever (nothing could ever commit it
-     away). Reported as `lastPreserved` (written to
-     `.git/snapshot-sidecar-preserved.json` as each path is moved, so it
+     away). Reported as `lastPreserved`; every checkout that kept something
+     is logged in `.git/snapshot-sidecar-preserved.json` (the last 100
+     entries, written through a temp file as each path is moved, so the log
      survives a crash and a restart) and counted in
      `snapshot.git.preserved`; the directory is never cleaned automatically.
      A path an interrupted checkout already placed is accepted as done.

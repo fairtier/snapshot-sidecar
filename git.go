@@ -79,6 +79,10 @@ type gitBackend struct {
 	// left uncommitted when it died is serve's to commit.
 	restoring bool
 
+	// preservedLog is the persisted record of what checkouts moved aside
+	// (guarded by stateMu).
+	preservedLog []gitPreserved
+
 	busyMu sync.Mutex // prevents concurrent saves/syncs
 
 	stateMu sync.Mutex
@@ -659,6 +663,14 @@ func (b *gitBackend) save(ctx context.Context) (resp *snapshotv1.TriggerSnapshot
 	defer b.busyMu.Unlock()
 	defer b.refreshState()
 
+	if err := b.finishPendingCheckout(); err != nil {
+		// Nothing may be committed over a half-done checkout.
+		if isBlocked(err) {
+			b.setLastError(err)
+			return &snapshotv1.TriggerSnapshotResponse{Status: "remote_changed"}, nil
+		}
+		return nil, err
+	}
 	if _, err := b.commitDirty(ctx, "save"); err != nil {
 		if errors.Is(err, errIndexLocked) {
 			span.AddEvent("save skipped: " + err.Error())
@@ -873,6 +885,17 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 		return nil
 	}
 	defer b.busyMu.Unlock()
+
+	if perr := b.finishPendingCheckout(); perr != nil {
+		// Nothing may be committed or checked out over a half-done
+		// checkout; the next tick retries.
+		b.setLastError(perr)
+		if isBlocked(perr) {
+			result = "blocked"
+			return nil
+		}
+		return perr
+	}
 
 	// Local err vars: the deferred recorder reads the *returned* error, so an
 	// up-to-date pull must not leak into it. fetch already treats up-to-date

@@ -1100,3 +1100,114 @@ func TestConcurrentGitCLI(t *testing.T) {
 		}
 	}
 }
+
+// The editor died with an unsaved edit and the remote changed the same file
+// meanwhile. Restore must not move the edit aside: serve's writer commits it
+// and the conflict rule puts it on a branch.
+func TestRestoreKeepsUnsavedEditorWork(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	writeFile(t, dir, "d.yaml", "v1\n")
+	if status := trigger(t, b); status != "created" {
+		t.Fatalf("save = %q", status)
+	}
+	writeFile(t, dir, "d.yaml", "unsaved editor work\n")
+	writeFile(t, dir, "new.yaml", "new editor file\n") // never committed
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"d.yaml": "console\n", "new.yaml": "console new\n"}, "console")
+	w.push()
+
+	// The init container: no AUTOSAVE_INTERVAL.
+	if err := restoreGit(t.Context(), testLogger(), testCfg(dir, remote)); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := readFile(t, dir, "d.yaml"); got != "unsaved editor work\n" {
+		t.Fatalf("d.yaml after restore = %q, want the unsaved edit in place", got)
+	}
+	if got := readFile(t, dir, "new.yaml"); got != "new editor file\n" {
+		t.Fatalf("new.yaml after restore = %q", got)
+	}
+
+	serve := mustBackend(t, writerCfg(dir, remote))
+	if got := mustSync(t, serve); got != "conflict" {
+		t.Fatalf("serve sync = %q, want conflict", got)
+	}
+	serve.stateMu.Lock()
+	c := serve.state.LastConflict
+	serve.stateMu.Unlock()
+	if got := readRemoteFile(t, remote, c.Branch, "d.yaml"); got != "unsaved editor work\n" {
+		t.Errorf("d.yaml on %s = %q", c.Branch, got)
+	}
+	if got := readRemoteFile(t, remote, c.Branch, "new.yaml"); got != "new editor file\n" {
+		t.Errorf("new.yaml on %s = %q", c.Branch, got)
+	}
+}
+
+// "Ignored" means what commitDirty's go-git Add skips. go-git does not honour
+// .git/info/exclude, so a file listed only there is committed like any other
+// — and therefore never blocks a writer: it goes through the conflict rule.
+func TestInfoExcludeMatchesCommit(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	writeFile(t, dir, ".git/info/exclude", "local.cfg\n")
+	writeFile(t, dir, "local.cfg", "machine-local\n")
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"local.cfg": "remote\n"}, "remote adds local.cfg")
+	w.push()
+
+	if got := mustSync(t, b); got != "conflict" {
+		t.Fatalf("sync = %q, want conflict (lastError %q)", got, b.state.LastError)
+	}
+	b.stateMu.Lock()
+	c := b.state.LastConflict
+	b.stateMu.Unlock()
+	if got := readRemoteFile(t, remote, c.Branch, "local.cfg"); got != "machine-local\n" {
+		t.Errorf("local.cfg on %s = %q", c.Branch, got)
+	}
+	if got := mustSync(t, b); got != "up-to-date" {
+		t.Errorf("follow-up sync = %q, want up-to-date", got)
+	}
+}
+
+// What was moved aside stays reported after a restart.
+func TestPreservedRecordSurvivesRestart(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, testCfg(dir, remote))
+	writeFile(t, dir, "rill.yaml", "platform copy\n")
+	w := newWriter(t, remote)
+	commitForced(t, w, "rill.yaml", "committed through the API\n")
+	mustSync(t, b)
+
+	b2 := mustBackend(t, testCfg(dir, remote))
+	assertPreserved(t, b2, dir, "rill.yaml", "platform copy\n")
+	// A later sync that preserves nothing keeps the record.
+	w.commitFiles(map[string]string{"z.yaml": "z\n"}, "more")
+	w.push()
+	mustSync(t, b2)
+	assertPreserved(t, b2, dir, "rill.yaml", "platform copy\n")
+}
+
+// A path an interrupted checkout already placed is accepted as done, not
+// reported as preserved.
+func TestResumedCheckoutAcceptsPlacedFile(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, testCfg(dir, remote))
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"added.yaml": "new\n"}, "remote adds")
+	w.push()
+	writeFile(t, dir, "added.yaml", "new\n") // placed before the crash
+
+	if got := mustSync(t, b); got != "pulled" {
+		t.Fatalf("sync = %q", got)
+	}
+	b.stateMu.Lock()
+	p := b.state.LastPreserved
+	b.stateMu.Unlock()
+	if p != nil {
+		t.Errorf("lastPreserved = %+v, want none", p)
+	}
+}

@@ -73,6 +73,11 @@ type gitBackend struct {
 	// A reader (viewer replica, pull-only checkout, the restore init
 	// container) never commits on its own.
 	writer bool
+	// restoring: this is the restore init container. It runs without
+	// AUTOSAVE_INTERVAL even on a writer's volume, so it never commits — but
+	// it never moves local work aside either (keepsLocal): an edit the app
+	// left uncommitted when it died is serve's to commit.
+	restoring bool
 
 	busyMu sync.Mutex // prevents concurrent saves/syncs
 
@@ -152,6 +157,7 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 
 	b.repo, b.wt = repo, wt
 	b.loadConflict()
+	b.loadPreserved()
 	b.cleanTmp()
 
 	// snapshot.git.state is sampled from the live classifier. classify() is
@@ -1042,6 +1048,14 @@ func (b *gitBackend) classify() (state, head, remote string) {
 	return b.ancestry(headRef.Hash(), remoteRef.Hash()), head, remote
 }
 
+// keepsLocal says whether a checkout must stop rather than move local work
+// (an uncommitted edit of a tracked file, a new non-ignored file) aside: on a
+// writer, and in restore, which cannot tell a writer's volume from a
+// reader's. Only a serving reader moves its own edits aside.
+func (b *gitBackend) keepsLocal() bool {
+	return b.writer || b.restoring
+}
+
 func (b *gitBackend) setLastError(err error) {
 	b.stateMu.Lock()
 	b.state.LastError = err.Error()
@@ -1079,6 +1093,7 @@ func restoreGit(ctx context.Context, logger *slog.Logger, cfg envConfig) error {
 	if err != nil {
 		return err
 	}
+	b.restoring = true
 	if err := b.syncOnce(ctx); err != nil {
 		return err
 	}

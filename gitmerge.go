@@ -655,12 +655,16 @@ type gitPreserved struct {
 }
 
 func (b *gitBackend) newAside() *aside {
-	return &aside{b: b, stamp: time.Now().UTC().Format("20060102T150405.000000000Z")}
+	b.stateMu.Lock()
+	prev := b.state.LastPreserved
+	b.stateMu.Unlock()
+	return &aside{b: b, prev: prev, stamp: time.Now().UTC().Format("20060102T150405.000000000Z")}
 }
 
 // aside moves obstructions into one preserved directory, created on first use.
 type aside struct {
 	b     *gitBackend
+	prev  *gitPreserved // the record before this checkout, kept if it preserves nothing
 	stamp string
 	paths []string
 }
@@ -688,6 +692,7 @@ func (a *aside) move(abs, p string) (string, error) {
 		return "", fmt.Errorf("preserve %s: %w", p, err)
 	}
 	a.paths = append(a.paths, p)
+	a.b.recordPreserved(a) // on disk before anything else can go wrong
 	return dest, nil
 }
 
@@ -705,6 +710,7 @@ func (a *aside) discard(moved, p string) {
 	}
 	if i := slices.Index(a.paths, p); i >= 0 {
 		a.paths = slices.Delete(a.paths, i, i+1)
+		a.b.recordPreserved(a)
 	}
 }
 
@@ -718,6 +724,7 @@ func (a *aside) done() {
 		}
 		return
 	}
+	tel.preserved.Add(context.Background(), int64(len(a.paths)))
 	for _, p := range a.paths {
 		a.b.logger.Warn("moved aside to make room for the remote version",
 			"path", p, "to", filepath.ToSlash(filepath.Join(a.dir(), p)))
@@ -747,7 +754,7 @@ func (b *gitBackend) checkout(from, to flatTree, a *aside) error {
 	}
 	sort.Strings(paths)
 
-	if b.writer {
+	if b.keepsLocal() {
 		for _, p := range paths {
 			old, tracked := from[p]
 			if !tracked {
@@ -848,6 +855,17 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 	case err != nil:
 		return fmt.Errorf("stat %s: %w", p, err)
 	case old == nil || fi.IsDir():
+		if !fi.IsDir() && want != nil {
+			// Already the new version: a checkout that was interrupted
+			// placed it.
+			done, err := b.holds(target, want)
+			if err != nil {
+				return err
+			}
+			if done {
+				return nil
+			}
+		}
 		// Untracked: a file the app created, ignored content, or what is
 		// left in a directory that becomes a file.
 		if err := b.obstruction(p, fi.IsDir(), a); err != nil {
@@ -867,7 +885,7 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 		switch {
 		case expected:
 			a.discard(moved, p)
-		case b.writer:
+		case b.keepsLocal():
 			// Edited since the check: put it back and stop; the next tick
 			// commits the edit. If it cannot go back it stays preserved.
 			if err := placeNoReplace(moved, target); err == nil {
@@ -896,10 +914,11 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 
 // obstruction handles untracked content at p that the new tree needs the
 // space of. Empty directories are removed. Ignored content, and anything on
-// a reader, is moved aside. A writer stops on anything else
-// (errWorktreeChanged): that is a file the app created after the sync
-// committed, and the next tick commits it, so it goes through the conflict
-// rule and reaches a branch instead of sitting unseen in .git.
+// a reader, is moved aside. A writer — and restore, which may run on a
+// writer's volume — stops on anything else (errWorktreeChanged): that is a
+// file the app created and nobody committed yet; serve's writer commits it,
+// so it goes through the conflict rule and reaches a branch instead of
+// sitting unseen in .git.
 func (b *gitBackend) obstruction(p string, isDir bool, a *aside) error {
 	abs := b.diskPath(p)
 	if isDir && !holdsFiles(abs) {
@@ -908,7 +927,7 @@ func (b *gitBackend) obstruction(p string, isDir bool, a *aside) error {
 		}
 		return nil
 	}
-	if b.writer {
+	if b.keepsLocal() {
 		ignored, err := b.allIgnored(p, isDir)
 		if err != nil {
 			return err
@@ -974,44 +993,29 @@ func (b *gitBackend) ignoreScope(dir []string, cache map[string]*gitignore.Scope
 	}
 	var s *gitignore.Scope
 	if len(dir) == 0 {
-		root, err := b.readGitignore(nil)
+		// The rules commitDirty's go-git Add actually applies: the root
+		// .gitignore and the worktree's own excludes. go-git v6.0.0-beta.2's
+		// Status/Add do not honour .git/info/exclude (a file listed only
+		// there is committed — TestInfoExcludeMatchesCommit), so neither
+		// does this: "ignored" here must mean "a commit will never take it".
+		root, err := gitignore.DirPatterns(b.wt.Filesystem(), nil)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read ignore rules: %w", err)
 		}
-		s = gitignore.NewScope(root)
+		s = gitignore.NewScope(append(root, b.wt.Excludes...))
 	} else {
 		parent, err := b.ignoreScope(dir[:len(dir)-1], cache)
 		if err != nil {
 			return nil, err
 		}
 		if s, err = parent.Descend(dir, func() ([]gitignore.Pattern, error) {
-			return b.readGitignore(dir)
+			return gitignore.DirPatterns(b.wt.Filesystem(), dir)
 		}); err != nil {
 			return nil, err
 		}
 	}
 	cache[key] = s
 	return s, nil
-}
-
-// readGitignore parses <dir>/.gitignore; no file means no patterns.
-func (b *gitBackend) readGitignore(dir []string) ([]gitignore.Pattern, error) {
-	data, err := os.ReadFile(filepath.Join(b.diskPath(strings.Join(dir, "/")), ".gitignore"))
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read .gitignore: %w", err)
-	}
-	var ps []gitignore.Pattern
-	for line := range strings.SplitSeq(string(data), "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		ps = append(ps, gitignore.ParsePattern(line, dir))
-	}
-	return ps, nil
 }
 
 // placeNoReplace moves src to dst unless dst exists (fs.ErrExist). A hard
@@ -1190,20 +1194,38 @@ func (b *gitBackend) recordConflict(c *gitConflict) {
 		"branch", c.Branch, "paths", strings.Join(c.Paths, ","))
 }
 
+// recordPreserved publishes and persists what checkout a keeps preserved
+// (or, once it keeps nothing, the record from before it), so the record
+// outlives the process — restore's in particular.
 func (b *gitBackend) recordPreserved(a *aside) {
-	if len(a.paths) == 0 {
-		return
+	rec := a.prev
+	if len(a.paths) > 0 {
+		paths := slices.Clone(a.paths)
+		sort.Strings(paths)
+		rec = &gitPreserved{
+			At:    time.Now().UTC().Format(time.RFC3339),
+			Dir:   filepath.ToSlash(a.dir()),
+			Paths: paths,
+		}
 	}
-	tel.preserved.Add(context.Background(), int64(len(a.paths)))
-	paths := slices.Clone(a.paths)
-	sort.Strings(paths)
 	b.stateMu.Lock()
-	b.state.LastPreserved = &gitPreserved{
-		At:    time.Now().UTC().Format(time.RFC3339),
-		Dir:   filepath.ToSlash(a.dir()),
-		Paths: paths,
-	}
+	b.state.LastPreserved = rec
 	b.stateMu.Unlock()
+	file := filepath.Join(b.cfg.ProjectDir, git.GitDirName, preservedFile)
+	var err error
+	if rec == nil {
+		if err = os.Remove(file); errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+	} else {
+		var data []byte
+		if data, err = json.Marshal(rec); err == nil {
+			err = os.WriteFile(file, data, 0o644)
+		}
+	}
+	if err != nil {
+		b.logger.Warn("could not persist the preserved record", "err", err)
+	}
 }
 
 // expectRef re-reads a ref after the sidecar moved it. go-git's ref writer
@@ -1226,6 +1248,20 @@ func (b *gitBackend) expectRef(name plumbing.ReferenceName, want plumbing.Hash) 
 // straight to the preserved directory.
 func (b *gitBackend) cleanTmp() {
 	_ = os.RemoveAll(filepath.Join(b.cfg.ProjectDir, git.GitDirName, checkoutTmpDir))
+}
+
+// preservedFile, inside .git, keeps lastPreserved across restarts.
+const preservedFile = "snapshot-sidecar-preserved.json"
+
+func (b *gitBackend) loadPreserved() {
+	data, err := os.ReadFile(filepath.Join(b.cfg.ProjectDir, git.GitDirName, preservedFile))
+	if err != nil {
+		return
+	}
+	var p gitPreserved
+	if json.Unmarshal(data, &p) == nil {
+		b.state.LastPreserved = &p
+	}
 }
 
 func (b *gitBackend) loadConflict() {

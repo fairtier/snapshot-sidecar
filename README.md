@@ -278,8 +278,11 @@ remote moved:
      new tree adds, ignored files left in a directory that becomes a file —
      is **moved aside** into `.git/snapshot-sidecar-preserved/<timestamp>/`
      rather than blocking the sync forever (nothing could ever commit it
-     away). Reported as `lastPreserved` and counted in
+     away). Reported as `lastPreserved` (written to
+     `.git/snapshot-sidecar-preserved.json` as each path is moved, so it
+     survives a crash and a restart) and counted in
      `snapshot.git.preserved`; the directory is never cleaned automatically.
+     A path an interrupted checkout already placed is accepted as done.
      This happens when someone commits a path the repo's `.gitignore` covers
      through an API that does not read `.gitignore`. If that path is one the
      deployment overlays at start (a platform-managed config file), the
@@ -299,6 +302,18 @@ A reader skips step 1 and never commits. Its uncommitted edits on paths the
 remote did not change stay as they are. An edit or file of its own in the way
 of the remote is moved aside like ignored content (a reader authors nothing,
 so this is never someone's work to publish) and the pull goes on.
+
+`restore` is the exception: it runs as a reader (the init container has no
+`AUTOSAVE_INTERVAL`) but may be on a writer's volume, holding what the app
+had not committed when the pod died. So it never commits and never moves
+local work aside — an uncommitted edit of a tracked file, or a new
+non-ignored file, in the way of the remote stops it (`blocked`, exit 0), and
+serve's writer then commits that work and puts it through the conflict rule.
+Only ignored content is moved aside by `restore`.
+
+"Ignored" means what a commit will never take: the `.gitignore` files and the
+worktree's excludes, as go-git's `Add` applies them. go-git does not honour
+`.git/info/exclude`, so a file listed only there is committed like any other.
 
 Ref moves (the commit, the branch reset, the conflict branch) are re-read
 after they are written, so a failed ref write surfaces as an error instead of

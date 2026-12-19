@@ -13,10 +13,16 @@ service SnapshotService {
 message TriggerSnapshotRequest {}
 
 message TriggerSnapshotResponse {
-  // "created", "unchanged", or "busy"
+  // "created", "unchanged", "busy", "conflict" or "remote_changed"
+  // (see README, Save status).
   string status = 1;
   string key = 2;
   string hash = 3;
+  // Git backend, when a path changed on both sides and the remote version
+  // was put in place: the branch holding this side's version, e.g.
+  // "conflict/main/0123456789ab". Set with status "conflict", and with
+  // "remote_changed" when that happened but the final push did not.
+  string conflict_branch = 4;
 }
 
 message ListSnapshotsRequest {}

@@ -158,21 +158,6 @@ func remoteHead(t *testing.T, remote string) plumbing.Hash {
 	return ref.Hash()
 }
 
-// setRemoteHead force-moves the bare remote's main — simulating an operator
-// resetting the branch to make the box's push fast-forwardable again.
-func setRemoteHead(t *testing.T, remote string, hash plumbing.Hash) {
-	t.Helper()
-	repo, err := git.PlainOpen(remote)
-	if err != nil {
-		t.Fatalf("open remote: %v", err)
-	}
-	err = repo.Storer.SetReference(
-		plumbing.NewHashReference(plumbing.NewBranchReferenceName("main"), hash))
-	if err != nil {
-		t.Fatalf("set remote main: %v", err)
-	}
-}
-
 func mustBackend(t *testing.T, cfg envConfig) *gitBackend {
 	t.Helper()
 	b, err := newGitBackend(t.Context(), testLogger(), cfg)
@@ -347,50 +332,34 @@ func TestSaveIgnoredOnlyChangesAreUnchanged(t *testing.T) {
 	}
 }
 
-func TestSaveRemoteChangedAndRetry(t *testing.T) {
+func TestSaveReconcilesWhenRemoteMoved(t *testing.T) {
 	remote, seedHead := seededRemote(t)
 	dir := t.TempDir()
 	b := mustBackend(t, testCfg(dir, remote))
 
-	// Someone pushes while we edit locally.
+	// Someone pushes while we edit locally, on another path.
 	w := newWriter(t, remote)
-	w.commitFiles(map[string]string{"remote.txt": "r\n"}, "remote edit")
+	remoteCommit := w.commitFiles(map[string]string{"remote.txt": "r\n"}, "remote edit")
 	w.push()
-	if err := os.WriteFile(filepath.Join(dir, "local.txt"), []byte("l\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, dir, "local.txt", "l\n")
 
-	if status := trigger(t, b); status != "remote_changed" {
-		t.Fatalf("save = %q, want remote_changed", status)
-	}
-	// The local commit exists and is durable…
-	headRef, err := b.repo.Head()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if headRef.Hash() == seedHead {
-		t.Error("local commit missing after remote_changed")
-	}
-
-	// …sync refuses to touch a diverged tree…
-	if err := b.syncOnce(t.Context()); err != nil {
-		t.Fatalf("syncOnce: %v", err)
-	}
-	if state := b.refreshState(); state != "diverged" {
-		t.Errorf("state = %q, want diverged", state)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "remote.txt")); err == nil {
-		t.Error("diverged sync pulled remote.txt — it must not")
-	}
-
-	// …until an operator makes the push fast-forwardable again; a repeated
-	// save is the retry path.
-	setRemoteHead(t, remote, seedHead)
 	if status := trigger(t, b); status != "created" {
-		t.Fatalf("retry save = %q, want created", status)
+		t.Fatalf("save = %q, want created", status)
 	}
-	if got := remoteHead(t, remote); got != headRef.Hash() {
-		t.Errorf("remote head = %s, want %s", got, headRef.Hash())
+	head := localHead(t, b)
+	if got := remoteHead(t, remote); got != head {
+		t.Fatalf("remote head = %s, want the replayed local head %s", got, head)
+	}
+	assertAncestor(t, b, remoteCommit, head)
+	assertAncestor(t, b, seedHead, head)
+	if got := readRemoteFile(t, remote, "main", "local.txt"); got != "l\n" {
+		t.Errorf("remote local.txt = %q", got)
+	}
+	if got := readFile(t, dir, "remote.txt"); got != "r\n" {
+		t.Errorf("remote.txt on disk = %q, want the remote edit", got)
+	}
+	if state := b.refreshState(); state != "in-sync" {
+		t.Errorf("state = %q, want in-sync", state)
 	}
 }
 
@@ -421,29 +390,6 @@ func TestSyncFastForwards(t *testing.T) {
 	}
 }
 
-func TestSyncSkipsDirtyTree(t *testing.T) {
-	remote, _ := seededRemote(t)
-	dir := t.TempDir()
-	b := mustBackend(t, testCfg(dir, remote))
-
-	if err := os.WriteFile(filepath.Join(dir, "wip.txt"), []byte("wip\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	w := newWriter(t, remote)
-	w.commitFiles(map[string]string{"remote.txt": "r\n"}, "remote edit")
-	w.push()
-
-	if err := b.syncOnce(t.Context()); err != nil {
-		t.Fatalf("syncOnce: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "remote.txt")); err == nil {
-		t.Error("dirty sync pulled remote.txt — it must not")
-	}
-	if state := b.refreshState(); state != "dirty" {
-		t.Errorf("state = %q, want dirty", state)
-	}
-}
-
 // ── list ─────────────────────────────────────────────────────────────────────
 
 func TestListSnapshotsMarksUnpushed(t *testing.T) {
@@ -452,14 +398,9 @@ func TestListSnapshotsMarksUnpushed(t *testing.T) {
 	b := mustBackend(t, testCfg(dir, remote))
 
 	// One unpushed local commit on top of the seed.
-	if err := os.WriteFile(filepath.Join(dir, "x.txt"), []byte("x\n"), 0o644); err != nil {
+	writeFile(t, dir, "x.txt", "x\n")
+	if _, err := b.commitDirty(t.Context(), "test"); err != nil {
 		t.Fatal(err)
-	}
-	w := newWriter(t, remote)
-	w.commitFiles(map[string]string{"remote.txt": "r\n"}, "remote edit")
-	w.push()
-	if status := trigger(t, b); status != "remote_changed" {
-		t.Fatalf("save = %q, want remote_changed", status)
 	}
 
 	resp, err := b.ListSnapshots(context.Background(), nil)
@@ -474,8 +415,7 @@ func TestListSnapshotsMarksUnpushed(t *testing.T) {
 	if got := snaps[0].GetKey(); got != "main@"+shortHash(snaps[0].GetHash())+" (unpushed)" {
 		t.Errorf("snapshot[0].key = %q, want unpushed marker", got)
 	}
-	// The seed commit exists on the remote (remote's history diverged, but
-	// the seed is still its ancestor — from this clone's view it is pushed).
+	// The seed commit exists on the remote.
 	if got := snaps[1].GetKey(); got != "main@"+shortHash(snaps[1].GetHash()) {
 		t.Errorf("snapshot[1].key = %q, want no unpushed marker", got)
 	}

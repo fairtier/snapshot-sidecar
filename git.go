@@ -29,17 +29,22 @@ import (
 )
 
 // The git backend treats the project directory as a working clone of a
-// remote (e.g. a per-box Gitea repo). "Snapshot" maps onto git verbs:
+// remote (e.g. a per-box Gitea repo) that other writers commit to as well.
+// "Snapshot" maps onto git verbs:
 //
 //   - save (TriggerSnapshot / autosave / SIGTERM): commit the dirty working
-//     tree, then a PLAIN push. A non-fast-forward rejection is surfaced as
-//     status "remote_changed" — the commit stays local, nothing is lost.
-//   - sync (SYNC_INTERVAL loop): fetch, then fast-forward pull — but ONLY
-//     when the tree is clean and no local commits are unpushed.
+//     tree, then a PLAIN push. If the remote moved, fetch and reconcile
+//     (gitmerge.go): replay the local commits onto the remote head, push.
+//   - sync (SYNC_INTERVAL loop): fetch; when the remote moved, reconcile. A
+//     writer (AUTOSAVE_INTERVAL set) first commits its dirty tree, so remote
+//     edits reach the working tree within one interval instead of waiting
+//     for the next autosave. A reader never commits; it pulls around its
+//     local edits as long as they touch other paths.
 //
-// Never force, never auto-merge: divergence is reported (TriggerSnapshot
-// status + GET /debug/sync-status), resolution is an explicit human action
-// (make the remote fast-forwardable, then save again).
+// Never force, never a merge commit, never lose either side: when both sides
+// changed the same path, the local side is pushed to a conflict branch first,
+// then the remote version is kept on the tracked branch (README "Conflict
+// rule"), and the conflict is reported in GET /debug/sync-status.
 //
 // defaultRemote is the only remote the backend ever talks to.
 const defaultRemote = "origin"
@@ -63,6 +68,21 @@ type gitBackend struct {
 	// operation — the credential never lands in .git/config on the volume.
 	clientOpts []gitclient.Option
 
+	// writer: AUTOSAVE_INTERVAL is set, so this instance publishes its
+	// edits — sync may commit the dirty tree to reconcile it with the remote.
+	// A reader (viewer replica, pull-only checkout, the restore init
+	// container) never commits on its own.
+	writer bool
+	// restoring: this is the restore init container. It runs without
+	// AUTOSAVE_INTERVAL even on a writer's volume, so it never commits — but
+	// it never moves local work aside either (keepsLocal): an edit the app
+	// left uncommitted when it died is serve's to commit.
+	restoring bool
+
+	// preservedLog is the persisted record of what checkouts moved aside
+	// (guarded by stateMu).
+	preservedLog []gitPreserved
+
 	busyMu sync.Mutex // prevents concurrent saves/syncs
 
 	stateMu sync.Mutex
@@ -79,6 +99,16 @@ type gitSyncState struct {
 	LastFetch  string `json:"lastFetch,omitempty"`
 	LastSave   string `json:"lastSave,omitempty"`
 	LastPull   string `json:"lastPull,omitempty"`
+	// LastSyncResult is the outcome of the last sync: up-to-date | pulled |
+	// rebased | conflict | blocked | skipped.
+	LastSyncResult string `json:"lastSyncResult,omitempty"`
+	// LastConflict is the last time both sides changed the same path, kept
+	// across restarts. It is history, not state: the branch it names holds
+	// the local side, the tracked branch the remote side.
+	LastConflict *gitConflict `json:"lastConflict,omitempty"`
+	// LastPreserved is the last time a sync moved content git does not track
+	// out of the way of the remote version (see README "Sync").
+	LastPreserved *gitPreserved `json:"lastPreserved,omitempty"`
 }
 
 func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gitBackend, error) {
@@ -90,6 +120,7 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 	b := &gitBackend{
 		logger: logger,
 		cfg:    cfg,
+		writer: cfg.AutosaveInterval > 0,
 		clientOpts: []gitclient.Option{
 			gitclient.WithHTTPAuth(&githttp.BasicAuth{
 				Username: username,
@@ -98,7 +129,7 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 		},
 	}
 
-	repo, err := git.PlainOpen(cfg.ProjectDir)
+	repo, err := openRepo(cfg.ProjectDir)
 	switch {
 	case err == nil:
 		if err := b.ensureRemote(repo); err != nil {
@@ -111,9 +142,13 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 			}
 		}
 	case errors.Is(err, git.ErrRepositoryNotExists):
-		repo, err = b.adopt(ctx)
-		if err != nil {
+		if _, err := b.adopt(ctx); err != nil {
 			return nil, err
+		}
+		// Reopen through openRepo: the handle adopt made writes the
+		// index in place.
+		if repo, err = openRepo(cfg.ProjectDir); err != nil {
+			return nil, fmt.Errorf("open adopted repository: %w", err)
 		}
 	default:
 		return nil, fmt.Errorf("open repository: %w", err)
@@ -125,6 +160,9 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 	}
 
 	b.repo, b.wt = repo, wt
+	b.loadConflict()
+	b.loadPreserved()
+	b.cleanTmp()
 
 	// snapshot.git.state is sampled from the live classifier. classify() is
 	// local-only (refs + worktree status), so collection stays cheap; skip it
@@ -587,10 +625,13 @@ var errIterDone = errors.New("iteration done")
 
 // ── serve: save / sync ───────────────────────────────────────────────────────
 
-// save commits the dirty working tree and plain-pushes. Non-fast-forward
-// rejection → status "remote_changed" (the commit stays local). A repeated
-// save after the remote was made fast-forwardable retries the push — that
-// is the resolution path.
+// save commits the dirty working tree and plain-pushes. When the push is
+// rejected because the remote moved, it fetches and reconciles (gitmerge.go)
+// and pushes the replayed head: status "created", or "conflict" when a path
+// changed on both sides (the local side is on the branch named in
+// /debug/sync-status). "remote_changed" is left for a reconcile that could
+// not finish now — the working tree changed under it, or the remote moved
+// again — and the next sync finishes it; the commit stays local meanwhile.
 func (b *gitBackend) save(ctx context.Context) (resp *snapshotv1.TriggerSnapshotResponse, err error) {
 	ctx, span := tel.tracer.Start(ctx, "snapshot.save", trace.WithAttributes(
 		attrBackend.String(backendGit),
@@ -622,58 +663,149 @@ func (b *gitBackend) save(ctx context.Context) (resp *snapshotv1.TriggerSnapshot
 	defer b.busyMu.Unlock()
 	defer b.refreshState()
 
-	status, err := b.wt.Status()
-	if err != nil {
-		return nil, fmt.Errorf("status: %w", err)
+	if err := b.finishPendingCheckout(); err != nil {
+		// Nothing may be committed over a half-done checkout.
+		if isBlocked(err) {
+			b.setLastError(err)
+			return &snapshotv1.TriggerSnapshotResponse{Status: "remote_changed"}, nil
+		}
+		return nil, err
 	}
-
-	span.SetAttributes(attribute.Bool("git.worktree.dirty", !status.IsClean()))
-	if !status.IsClean() {
-		span.SetAttributes(attribute.Int("git.worktree.changed_files", len(status)))
-		if err := b.wt.AddWithOptions(&git.AddOptions{All: true}); err != nil {
-			return nil, fmt.Errorf("add: %w", err)
+	if _, err := b.commitDirty(ctx, "save"); err != nil {
+		if errors.Is(err, errIndexLocked) {
+			span.AddEvent("save skipped: " + err.Error())
+			return &snapshotv1.TriggerSnapshotResponse{Status: "busy"}, nil
 		}
-		msg := "snapshot-sidecar: save " + time.Now().UTC().Format(time.RFC3339)
-		if _, err := b.wt.Commit(msg, &git.CommitOptions{Author: b.signature()}); err != nil &&
-			!errors.Is(err, git.ErrEmptyCommit) {
-			return nil, fmt.Errorf("commit: %w", err)
-		}
-		span.AddEvent("commit created")
+		return nil, err
 	}
 
 	head, err := b.repo.Head()
 	if err != nil {
 		return nil, fmt.Errorf("head: %w", err)
 	}
-	hash := head.Hash().String()
-	key := fmt.Sprintf("%s@%s", b.cfg.GitBranch, shortHash(hash))
-	span.SetAttributes(attrKey.String(key), attrHash.String(hash))
-
 	if remoteRef, err := b.repo.Reference(
 		plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch), true,
 	); err == nil && remoteRef.Hash() == head.Hash() {
+		hash := head.Hash().String()
+		span.SetAttributes(attrHash.String(hash))
 		return &snapshotv1.TriggerSnapshotResponse{Status: "unchanged", Hash: hash}, nil
 	}
 
-	err = b.remoteOp(ctx, "git.push", func(ctx context.Context) error {
-		return b.repo.PushContext(ctx, &git.PushOptions{RemoteName: defaultRemote, ClientOptions: b.clientOpts})
-	})
-	switch {
-	case err == nil, errors.Is(err, git.NoErrAlreadyUpToDate):
+	status, conflictBranch := "created", ""
+	err = b.pushBranch(ctx)
+	if err != nil && isNonFastForward(err) {
+		span.AddEvent("push rejected: non-fast-forward, reconciling with the remote")
+		b.logger.Info("push rejected: remote changed, reconciling")
+		status, conflictBranch, err = b.saveReconcile(ctx)
+	}
+	if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+		return nil, fmt.Errorf("push: %w", err)
+	}
+
+	head, err = b.repo.Head()
+	if err != nil {
+		return nil, fmt.Errorf("head: %w", err)
+	}
+	hash := head.Hash().String()
+	key := fmt.Sprintf("%s@%s", b.cfg.GitBranch, shortHash(hash))
+	span.SetAttributes(attrKey.String(key), attrHash.String(hash))
+	if status != "remote_changed" {
 		b.stateMu.Lock()
 		b.state.LastSave = time.Now().UTC().Format(time.RFC3339)
 		b.stateMu.Unlock()
-		b.logger.Info("saved", "key", key)
-		return &snapshotv1.TriggerSnapshotResponse{Status: "created", Key: key, Hash: hash}, nil
-	case isNonFastForward(err):
-		// Not an error for the caller — the commit is safe locally and a
-		// human resolves the divergence — but worth an event on the trace.
-		span.AddEvent("push rejected: non-fast-forward, commit kept local")
-		b.logger.Warn("push rejected: remote changed", "key", key)
-		return &snapshotv1.TriggerSnapshotResponse{Status: "remote_changed", Key: key, Hash: hash}, nil
-	default:
-		return nil, fmt.Errorf("push: %w", err)
+		b.logger.Info("saved", "key", key, "status", status)
 	}
+	return &snapshotv1.TriggerSnapshotResponse{Status: status, Key: key, Hash: hash, ConflictBranch: conflictBranch}, nil
+}
+
+// saveReconcile is save's answer to a rejected push: fetch, reconcile, and
+// map the outcome onto a save status, plus the conflict branch for
+// "conflict".
+func (b *gitBackend) saveReconcile(ctx context.Context) (string, string, error) {
+	if err := b.fetch(ctx, b.repo); err != nil {
+		return "", "", err
+	}
+	res, err := b.reconcile(ctx)
+	if isBlocked(err) {
+		b.setLastError(err)
+	}
+	return saveStatus(res, err)
+}
+
+// saveStatus maps a reconcile outcome onto a save status. The conflict
+// branch goes with every outcome whose checkout already put the remote
+// version in place, including one whose final push failed
+// (remote_changed): the next save may then push cleanly, and this is the
+// only answer that tells the user where their version went.
+func saveStatus(res reconcileResult, err error) (status, conflictBranch string, _ error) {
+	switch {
+	case errors.Is(err, errIndexLocked):
+		return "busy", "", nil
+	case isBlocked(err):
+		return "remote_changed", "", nil
+	case err != nil:
+		return "", "", err
+	}
+	if res.Conflict != nil {
+		conflictBranch = res.Conflict.Branch
+	}
+	if !res.Pushed {
+		return "remote_changed", conflictBranch, nil
+	}
+	if res.Conflict != nil {
+		return "conflict", conflictBranch, nil
+	}
+	return "created", "", nil
+}
+
+// commitDirty commits the whole working tree (.gitignore-aware) if it has
+// changes, holding .git/index.lock. Returns whether a commit was made.
+func (b *gitBackend) commitDirty(ctx context.Context, what string) (bool, error) {
+	span := trace.SpanFromContext(ctx)
+	status, err := b.wt.Status()
+	if err != nil {
+		return false, fmt.Errorf("status: %w", err)
+	}
+	span.SetAttributes(attribute.Bool("git.worktree.dirty", !status.IsClean()))
+	if status.IsClean() {
+		return false, nil
+	}
+	span.SetAttributes(attribute.Int("git.worktree.changed_files", len(status)))
+
+	release, err := b.lockIndex()
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	if err := b.wt.AddWithOptions(&git.AddOptions{All: true}); err != nil {
+		return false, fmt.Errorf("add: %w", err)
+	}
+	msg := "snapshot-sidecar: " + what + " " + time.Now().UTC().Format(time.RFC3339)
+	h, err := b.wt.Commit(msg, &git.CommitOptions{Author: b.signature()})
+	if err != nil {
+		if errors.Is(err, git.ErrEmptyCommit) {
+			return false, nil
+		}
+		return false, fmt.Errorf("commit: %w", err)
+	}
+	if err := b.expectRef(plumbing.HEAD, h); err != nil {
+		return false, fmt.Errorf("commit: %w", err)
+	}
+	span.AddEvent("commit created")
+	return true, nil
+}
+
+// pushBranch plain-pushes the tracked branch, and only it: conflict branches
+// are pushed once by preserveLocal and never again (a human may delete them).
+func (b *gitBackend) pushBranch(ctx context.Context) error {
+	ref := plumbing.NewBranchReferenceName(b.cfg.GitBranch).String()
+	return b.remoteOp(ctx, "git.push", func(ctx context.Context) error {
+		return b.repo.PushContext(ctx, &git.PushOptions{
+			RemoteName:    defaultRemote,
+			RefSpecs:      []gitconfig.RefSpec{gitconfig.RefSpec(ref + ":" + ref)},
+			ClientOptions: b.clientOpts,
+		})
+	})
 }
 
 // remoteOp wraps a fetch/push/pull in a span. Up-to-date, empty-remote and
@@ -709,8 +841,9 @@ func isNonFastForward(err error) bool {
 		strings.Contains(err.Error(), "non-fast-forward")
 }
 
-// syncLoop periodically fast-forwards the working tree from the remote.
-// It never commits and never pushes — saves are explicit (RPC/autosave).
+// syncLoop periodically reconciles the working tree with the remote. It
+// commits and pushes only to join a remote that moved (see syncOnce);
+// publishing local edits on their own is save's job.
 func (b *gitBackend) syncLoop(ctx context.Context, interval time.Duration) {
 	// One immediate iteration so a fresh pod converges without waiting.
 	if err := b.syncOnce(ctx); err != nil {
@@ -732,6 +865,18 @@ func (b *gitBackend) syncLoop(ctx context.Context, interval time.Duration) {
 	}
 }
 
+// syncOnce fetches and, when the remote moved, reconciles:
+//
+//   - remote unchanged (in-sync, or only local commits/edits): nothing — the
+//     tick costs one ref advertisement and no worktree scan.
+//   - remote moved: a writer commits its dirty tree, then reconcile replays
+//     local commits onto the remote, moves the working tree and pushes. A
+//     reader reconciles without committing; its uncommitted edits stay as
+//     they are unless an incoming change touches the same path, which
+//     blocks the sync until they are gone.
+//
+// Content outcomes (blocked, conflict) are reported, not returned: only a
+// failure to talk to the remote or to write the repository is an error.
 func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 	ctx, span := tel.tracer.Start(ctx, "snapshot.sync", trace.WithAttributes(
 		attribute.String("git.branch", b.cfg.GitBranch),
@@ -746,6 +891,9 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 		tel.syncDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(
 			withErrType([]attribute.KeyValue{attrSyncResult.String(result)}, err)...,
 		))
+		b.stateMu.Lock()
+		b.state.LastSyncResult = result
+		b.stateMu.Unlock()
 	}()
 
 	if !b.busyMu.TryLock() {
@@ -753,6 +901,17 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 		return nil
 	}
 	defer b.busyMu.Unlock()
+
+	if perr := b.finishPendingCheckout(); perr != nil {
+		// Nothing may be committed or checked out over a half-done
+		// checkout; the next tick retries.
+		b.setLastError(perr)
+		if isBlocked(perr) {
+			result = "blocked"
+			return nil
+		}
+		return perr
+	}
 
 	// Local err vars: the deferred recorder reads the *returned* error, so an
 	// up-to-date pull must not leak into it. fetch already treats up-to-date
@@ -765,50 +924,116 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 	b.state.LastFetch = time.Now().UTC().Format(time.RFC3339)
 	b.stateMu.Unlock()
 
-	state := b.refreshState()
-	span.SetAttributes(attrGitState.String(state))
-	if state == "unborn" {
+	rel := b.relation()
+	span.SetAttributes(attrGitState.String(rel))
+	switch rel {
+	case "unborn":
 		// Opening the repository finishes an incomplete adoption, so this
 		// should not happen; if it does, fail loudly so the init container
 		// does not start the app on an empty project. A restart resumes the
 		// adoption.
+		state := b.refreshState()
 		b.stateMu.Lock()
 		remoteHead := b.state.RemoteHead
 		b.stateMu.Unlock()
+		span.SetAttributes(attrGitState.String(state))
 		uerr := fmt.Errorf(
 			"local branch %q has no commits but %s/%s is at %s: adoption did not complete; "+
 				"restart to resume it, or see \"Manual recovery\" in the snapshot-sidecar README",
 			b.cfg.GitBranch, defaultRemote, b.cfg.GitBranch, remoteHead)
 		b.setLastError(uerr)
 		return uerr
-	}
-	if state != "behind" {
-		// in-sync: nothing to do; dirty/ahead/diverged: hands off — pulling
-		// would need a merge, and merges are a human decision here.
-		if state == "in-sync" {
+	case "in-sync", "ahead":
+		// The remote did not move: nothing to take in. Uncommitted edits and
+		// unpushed commits are save's to publish.
+		if rel == "in-sync" {
 			result = "up-to-date"
 		}
 		return nil
 	}
 
-	if perr := b.remoteOp(ctx, "git.pull", func(ctx context.Context) error {
-		return b.wt.PullContext(ctx, &git.PullOptions{
-			RemoteName:    defaultRemote,
-			ReferenceName: plumbing.NewBranchReferenceName(b.cfg.GitBranch),
-			ClientOptions: b.clientOpts,
-		})
-	}); perr != nil && !errors.Is(perr, git.NoErrAlreadyUpToDate) {
-		b.setLastError(fmt.Errorf("pull: %w", perr))
-		return fmt.Errorf("pull: %w", perr)
+	// behind or diverged: the remote moved.
+	if b.writer {
+		if _, cerr := b.commitDirty(ctx, "sync"); cerr != nil {
+			if errors.Is(cerr, errIndexLocked) {
+				span.AddEvent("sync skipped: " + cerr.Error())
+				return nil
+			}
+			b.setLastError(cerr)
+			return cerr
+		}
 	}
 
+	res, rerr := b.reconcile(ctx)
+	defer b.refreshState()
+	switch {
+	case errors.Is(rerr, errIndexLocked):
+		span.AddEvent("sync skipped: " + rerr.Error())
+		return nil
+	case isBlocked(rerr):
+		result = "blocked"
+		span.AddEvent("sync blocked: " + rerr.Error())
+		b.logger.Info("sync blocked", "reason", rerr.Error())
+		b.setLastError(rerr)
+		return nil
+	case rerr != nil:
+		b.setLastError(rerr)
+		return rerr
+	}
+
+	result = res.Result
+	now := time.Now().UTC().Format(time.RFC3339)
 	b.stateMu.Lock()
-	b.state.LastPull = time.Now().UTC().Format(time.RFC3339)
+	b.state.LastPull = now
+	if res.Pushed && res.Result != "pulled" {
+		b.state.LastSave = now
+	}
+	if res.Pushed {
+		b.state.LastError = ""
+	}
 	b.stateMu.Unlock()
-	b.refreshState()
-	result = "pulled"
-	b.logger.Info("pulled remote changes")
+	b.logger.Info("synced with remote", "result", res.Result, "head", res.Head.String(), "pushed", res.Pushed)
 	return nil
+}
+
+// relation compares the local branch with the remote-tracking branch from
+// refs alone — no working-tree scan, so a tick where nothing moved is cheap:
+// unborn | in-sync | ahead | behind | diverged. "in-sync" also covers "no
+// remote branch" (nothing to take in).
+func (b *gitBackend) relation() string {
+	remoteRef, remoteErr := b.repo.Reference(
+		plumbing.NewRemoteReferenceName(defaultRemote, b.cfg.GitBranch), true,
+	)
+	headRef, err := b.repo.Head()
+	if err != nil {
+		if remoteErr == nil {
+			return "unborn"
+		}
+		return "in-sync"
+	}
+	if remoteErr != nil {
+		return "ahead"
+	}
+	return b.ancestry(headRef.Hash(), remoteRef.Hash())
+}
+
+// ancestry classifies head against remote: in-sync | ahead | behind | diverged.
+func (b *gitBackend) ancestry(head, remote plumbing.Hash) string {
+	if head == remote {
+		return "in-sync"
+	}
+	headC, errH := b.repo.CommitObject(head)
+	remoteC, errR := b.repo.CommitObject(remote)
+	if errH != nil || errR != nil {
+		return "diverged" // can't prove ancestry: be conservative
+	}
+	if ok, err := remoteC.IsAncestor(headC); err == nil && ok {
+		return "ahead"
+	}
+	if ok, err := headC.IsAncestor(remoteC); err == nil && ok {
+		return "behind"
+	}
+	return "diverged"
 }
 
 // refreshState reclassifies local vs remote and records it for
@@ -856,25 +1081,18 @@ func (b *gitBackend) classify() (state, head, remote string) {
 		return state, head, ""
 	}
 
-	if state != "" { // dirty trumps ahead/behind for the pull decision
+	if state != "" { // dirty trumps ahead/behind in the reported state
 		return state, head, remote
 	}
-	if head == remote {
-		return "in-sync", head, remote
-	}
+	return b.ancestry(headRef.Hash(), remoteRef.Hash()), head, remote
+}
 
-	headC, errH := b.repo.CommitObject(headRef.Hash())
-	remoteC, errR := b.repo.CommitObject(remoteRef.Hash())
-	if errH != nil || errR != nil {
-		return "diverged", head, remote // can't prove ancestry: be conservative
-	}
-	if ok, err := remoteC.IsAncestor(headC); err == nil && ok {
-		return "ahead", head, remote
-	}
-	if ok, err := headC.IsAncestor(remoteC); err == nil && ok {
-		return "behind", head, remote
-	}
-	return "diverged", head, remote
+// keepsLocal says whether a checkout must stop rather than move local work
+// (an uncommitted edit of a tracked file, a new non-ignored file) aside: on a
+// writer, and in restore, which cannot tell a writer's volume from a
+// reader's. Only a serving reader moves its own edits aside.
+func (b *gitBackend) keepsLocal() bool {
+	return b.writer || b.restoring
 }
 
 func (b *gitBackend) setLastError(err error) {
@@ -904,14 +1122,17 @@ func (b *gitBackend) registerDebug(mux *http.ServeMux) {
 // ── restore ──────────────────────────────────────────────────────────────────
 
 // restoreGit is the init-container entrypoint: open-or-adopt the project
-// directory, then try one fast-forward sync. Content-level states (dirty,
-// diverged) exit 0 — serve owns them; only config/transport errors fail the
+// directory, then one sync as a reader (the init container sets no
+// AUTOSAVE_INTERVAL): a clone left diverged by an earlier version is
+// reconciled here, before the app starts. Content-level outcomes (dirty,
+// blocked) exit 0 — serve owns them; only config/transport errors fail the
 // init container.
 func restoreGit(ctx context.Context, logger *slog.Logger, cfg envConfig) error {
 	b, err := newGitBackend(ctx, logger, cfg)
 	if err != nil {
 		return err
 	}
+	b.restoring = true
 	if err := b.syncOnce(ctx); err != nil {
 		return err
 	}

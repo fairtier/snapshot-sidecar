@@ -4,8 +4,10 @@
 
 A generic Kubernetes sidecar for persisting project directories with two
 backends (`SNAPSHOT_BACKEND=s3|git`): S3 tar.gz snapshots, or a git working
-clone (save = commit + plain push, sync = fast-forward pull; never force,
-never auto-merge). Two subcommands: `restore` (init container, downloads the
+clone shared with other writers (save = commit + plain push; sync = fetch and,
+when the remote moved, replay local commits onto it; never force, never a
+merge commit, a same-path conflict keeps the remote version and pushes the
+local one to a conflict branch). Two subcommands: `restore` (init container, downloads the
 latest snapshot / adopts the clone) and `serve` (sidecar, ConnectRPC server
 with on-demand + periodic + SIGTERM snapshots). See [README.md](README.md)
 for full documentation.
@@ -17,7 +19,7 @@ for full documentation.
 go build -o snapshot-sidecar .
 
 # Run tests (git backend tests use in-process file remotes — no git binary,
-# no network)
+# no network; gitmerge_test.go runs two writers against one bare remote)
 go test -race -count=1 ./...
 
 # Lint
@@ -34,10 +36,22 @@ Small Go binary, one file per concern:
 - `s3.go` — `snapshotter`: tar/gzip creation, SHA-256 deduplication, S3
   upload, `latestMarker` (latest.json) management, tar.gz restore.
 - `git.go` — `gitBackend`: adopt/restore, commit+push save (non-fast-forward
-  → status `remote_changed`), clean-only fast-forward sync loop
-  (`SYNC_INTERVAL`), `GET /debug/sync-status`. Pure-Go git via go-git v6;
-  the token travels in-process (`ClientOptions`/`WithHTTPAuth`), never
-  touching `.git/config`.
+  → reconcile, then push), the sync loop (`SYNC_INTERVAL`; idle ticks compare
+  refs only), `GET /debug/sync-status`. Pure-Go git via go-git v6; the token
+  travels in-process (`ClientOptions`/`WithHTTPAuth`), never touching
+  `.git/config`. Writer (`AUTOSAVE_INTERVAL` set) vs reader decides whether
+  sync may commit.
+- `gitmerge.go` — `reconcile`: merge base, per-path change sets, conflict
+  detection, conflict branch push, per-commit replay (tree/commit objects
+  built directly — go-git has no rebase), and the guarded working-tree
+  checkout (rename-away + check, hard-link placement, untracked obstructions
+  moved to `.git/snapshot-sidecar-preserved`). Content-level stops are
+  `errWorktreeChanged`/`errBlocked` — reported, never fatal to restore. See
+  README "Sync" and "Conflict rule".
+- `gitindex.go` — sharing `.git` with the git CLI: `openRepo` (atomic index
+  and ref writes via a billy wrapper that hides ReadAndWriteCapability) and
+  `lockIndex` (`.git/index.lock`). Always open the repository through
+  `openRepo`.
 - `otel.go` — OpenTelemetry: SDK setup (OTLP/HTTP, off unless
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set), the shared instrument set (`tel`),
   attribute keys, and the `withTrigger`/`triggerFrom` context tag that tells
@@ -73,7 +87,7 @@ buf generate
 Requires: [buf](https://buf.build/), `protoc-gen-go`, `protoc-gen-connect-go`
 
 NOTE: `TriggerSnapshotResponse.status` is a free-form string — new statuses
-(like `remote_changed`) do NOT require a proto change. fairtier.com's
+(like `remote_changed`, `conflict`) do NOT require a proto change. fairtier.com's
 platform_api vendors a superset of this proto; if you DO change the proto,
 that copy must be updated in lockstep.
 
@@ -83,7 +97,7 @@ All via environment variables — see [README.md](README.md) for the full table.
 S3 credentials use standard AWS SDK env vars (`AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL`, `AWS_REGION`); the git backend
 uses `GIT_REMOTE_URL`/`GIT_TOKEN` (+ optional `GIT_BRANCH`, `GIT_USERNAME`,
-`GIT_AUTHOR_*`, `SYNC_INTERVAL`). Telemetry uses the standard `OTEL_*` env
+`GIT_AUTHOR_*`, `SYNC_INTERVAL`; `AUTOSAVE_INTERVAL` also makes it a writer). Telemetry uses the standard `OTEL_*` env
 vars and stays off until an OTLP endpoint is set.
 
 ## CI

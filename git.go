@@ -726,21 +726,36 @@ func (b *gitBackend) saveReconcile(ctx context.Context) (string, string, error) 
 		return "", "", err
 	}
 	res, err := b.reconcile(ctx)
+	if isBlocked(err) {
+		b.setLastError(err)
+	}
+	return saveStatus(res, err)
+}
+
+// saveStatus maps a reconcile outcome onto a save status. The conflict
+// branch goes with every outcome whose checkout already put the remote
+// version in place, including one whose final push failed
+// (remote_changed): the next save may then push cleanly, and this is the
+// only answer that tells the user where their version went.
+func saveStatus(res reconcileResult, err error) (status, conflictBranch string, _ error) {
 	switch {
 	case errors.Is(err, errIndexLocked):
 		return "busy", "", nil
 	case isBlocked(err):
-		b.setLastError(err)
 		return "remote_changed", "", nil
 	case err != nil:
 		return "", "", err
-	case !res.Pushed:
-		return "remote_changed", "", nil
-	case res.Conflict != nil:
-		return "conflict", res.Conflict.Branch, nil
-	default:
-		return "created", "", nil
 	}
+	if res.Conflict != nil {
+		conflictBranch = res.Conflict.Branch
+	}
+	if !res.Pushed {
+		return "remote_changed", conflictBranch, nil
+	}
+	if res.Conflict != nil {
+		return "conflict", conflictBranch, nil
+	}
+	return "created", "", nil
 }
 
 // commitDirty commits the whole working tree (.gitignore-aware) if it has

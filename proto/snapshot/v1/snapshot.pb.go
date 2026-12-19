@@ -64,8 +64,10 @@ type TriggerSnapshotResponse struct {
 	Status string `protobuf:"bytes,1,opt,name=status,proto3" json:"status,omitempty"`
 	Key    string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	Hash   string `protobuf:"bytes,3,opt,name=hash,proto3" json:"hash,omitempty"`
-	// With status "conflict" (git backend): the branch holding this side's
-	// version of the conflicting paths, e.g. "conflict/main/0123456789ab".
+	// Git backend, when a path changed on both sides and the remote version
+	// was put in place: the branch holding this side's version, e.g.
+	// "conflict/main/0123456789ab". Set with status "conflict", and with
+	// "remote_changed" when that happened but the final push did not.
 	ConflictBranch string `protobuf:"bytes,4,opt,name=conflict_branch,json=conflictBranch,proto3" json:"conflict_branch,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache

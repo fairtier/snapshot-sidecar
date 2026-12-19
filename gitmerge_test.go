@@ -1373,3 +1373,30 @@ func TestPendingCheckoutWithMissingObjectIsDropped(t *testing.T) {
 		t.Errorf("a.yaml on main = %q", got)
 	}
 }
+
+// The conflict branch goes with every outcome whose checkout already put the
+// remote version in place, and with nothing else.
+func TestSaveStatusConflictBranch(t *testing.T) {
+	c := &gitConflict{Branch: "conflict/main/0123456789ab"}
+	for _, tc := range []struct {
+		name           string
+		res            reconcileResult
+		err            error
+		status, branch string
+	}{
+		{"rebased", reconcileResult{Pushed: true}, nil, "created", ""},
+		{"conflict", reconcileResult{Pushed: true, Conflict: c}, nil, "conflict", c.Branch},
+		{"conflict, push failed", reconcileResult{Conflict: c}, nil, "remote_changed", c.Branch},
+		{"push failed", reconcileResult{}, nil, "remote_changed", ""},
+		{"blocked", reconcileResult{}, errBlocked{errors.New("x")}, "remote_changed", ""},
+		{"locked", reconcileResult{}, errIndexLocked, "busy", ""},
+	} {
+		status, branch, err := saveStatus(tc.res, tc.err)
+		if err != nil || status != tc.status || branch != tc.branch {
+			t.Errorf("%s: got (%q, %q, %v), want (%q, %q)", tc.name, status, branch, err, tc.status, tc.branch)
+		}
+	}
+	if _, _, err := saveStatus(reconcileResult{}, errors.New("boom")); err == nil {
+		t.Error("a plain error must be returned")
+	}
+}

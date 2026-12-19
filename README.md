@@ -235,7 +235,7 @@ the replayed head. Statuses:
 | `unchanged`      | Nothing to save. |
 | `busy`           | Another save/sync is running, or another git process holds `.git/index.lock`; retry. |
 | `conflict`       | Saved, but a path changed on both sides: the remote version was kept, and the response's `conflictBranch` names the branch holding the local one (see [Conflict rule](#conflict-rule)). |
-| `remote_changed` | The reconcile could not finish now (the working tree changed under it, or the remote moved again); the commit stays local and the next sync finishes it. |
+| `remote_changed` | The reconcile could not finish now (the working tree changed under it, or the remote moved again); the commit stays local and the next sync finishes it. If a conflict was already resolved before the push failed, `conflictBranch` is set as for `conflict`: the next save may report `created`, so this is the answer that names the branch. |
 
 ### Sync
 

@@ -1330,3 +1330,35 @@ func TestHalfDoneCheckoutPutsMovedFileBack(t *testing.T) {
 		t.Errorf("a.yaml on %s = %q", c.Branch, got)
 	}
 }
+
+// A crash can keep the synced checkout record and lose the unsynced
+// objects it names. Restore and save must still work: the record is
+// dropped instead of blocking the pod for good.
+func TestPendingCheckoutWithMissingObjectIsDropped(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	writeFile(t, dir, "a.yaml", "v1\n")
+	if status := trigger(t, b); status != "created" {
+		t.Fatalf("save = %q", status)
+	}
+	missing := strings.Repeat("ab", 20)
+	if err := b.writePendingCheckout(pendingCheckout{From: localHead(t, b).String(), To: missing, Preserved: ".git/x"}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "a.yaml", "unsaved\n")
+
+	if err := restoreGit(t.Context(), testLogger(), testCfg(dir, remote)); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git", checkoutFile)); err == nil {
+		t.Fatal("pending checkout record left behind")
+	}
+	serve := mustBackend(t, writerCfg(dir, remote))
+	if status := trigger(t, serve); status != "created" {
+		t.Fatalf("save = %q, want the edit saved", status)
+	}
+	if got := readRemoteFile(t, remote, "main", "a.yaml"); got != "unsaved\n" {
+		t.Errorf("a.yaml on main = %q", got)
+	}
+}

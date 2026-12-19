@@ -1441,21 +1441,17 @@ func (b *gitBackend) finishPendingCheckout() error {
 		b.clearPendingCheckout()
 		return nil //nolint:nilerr // no head: nothing a rollback could restore
 	}
-	fromC, err := b.repo.CommitObject(plumbing.NewHash(p.From))
+	oldTree, newTree, err := b.pendingTrees(p)
 	if err != nil {
-		return fmt.Errorf("pending checkout: %w", err)
-	}
-	toC, err := b.repo.CommitObject(plumbing.NewHash(p.To))
-	if err != nil {
-		return fmt.Errorf("pending checkout: %w", err)
-	}
-	oldTree, err := flattenCommit(fromC)
-	if err != nil {
-		return err
-	}
-	newTree, err := flattenCommit(toC)
-	if err != nil {
-		return err
+		// The marker is synced to disk, the replayed objects it names are
+		// not: after a crash they can be gone. Without them there is nothing
+		// to roll back to, and keeping the record would stop every restore
+		// and save for good. Drop it; the cost is that what the checkout had
+		// written may be committed as a local edit.
+		b.logger.Error("pending checkout names objects that cannot be read; dropping the record without a rollback",
+			"from", p.From, "to", p.To, "err", err)
+		b.clearPendingCheckout()
+		return nil
 	}
 
 	back, undo := flatTree{}, flatTree{}
@@ -1473,14 +1469,14 @@ func (b *gitBackend) finishPendingCheckout() error {
 					return err
 				}
 				if err := placeNoReplace(moved, abs); err != nil && !errors.Is(err, fs.ErrExist) {
-					return fmt.Errorf("put %s back: %w", path, err)
+					return errBlocked{fmt.Errorf("roll back the unfinished checkout: put %s back: %w", path, err)}
 				}
 				continue
 			}
 		}
 		done, err := b.holds(abs, want)
 		if err != nil {
-			return err
+			return errBlocked{fmt.Errorf("roll back the unfinished checkout: %w", err)}
 		}
 		if !done {
 			continue // the old version, or the app's own content
@@ -1508,6 +1504,27 @@ func (b *gitBackend) finishPendingCheckout() error {
 	}
 	b.clearPendingCheckout()
 	return nil
+}
+
+// pendingTrees reads the two commits a pending checkout record names.
+func (b *gitBackend) pendingTrees(p pendingCheckout) (flatTree, flatTree, error) {
+	fromC, err := b.repo.CommitObject(plumbing.NewHash(p.From))
+	if err != nil {
+		return nil, nil, err
+	}
+	toC, err := b.repo.CommitObject(plumbing.NewHash(p.To))
+	if err != nil {
+		return nil, nil, err
+	}
+	oldTree, err := flattenCommit(fromC)
+	if err != nil {
+		return nil, nil, err
+	}
+	newTree, err := flattenCommit(toC)
+	if err != nil {
+		return nil, nil, err
+	}
+	return oldTree, newTree, nil
 }
 
 func (b *gitBackend) loadConflict() {

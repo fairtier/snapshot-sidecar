@@ -269,7 +269,12 @@ remote moved:
      (paths holding the new version get the old one again; a tracked file it
      had moved aside is put back) before anything is committed — otherwise a
      writer would commit the half-written remote version as its own edit,
-     and undo a later remote revert of it.
+     and undo a later remote revert of it. A rollback that cannot write
+     reports `blocked` and is retried; restore still exits 0. If a crash lost
+     the commits the record names (git objects are not synced to disk, the
+     record is), the record is dropped with an error log and no rollback:
+     the half-written content may then be committed as an edit, which beats
+     a pod that never starts.
    - Each path is then replaced on its own. The new version is written to a
      temp file inside `.git` first. Whatever is at the path is then renamed
      into this checkout's preserved directory (below) and judged there, where

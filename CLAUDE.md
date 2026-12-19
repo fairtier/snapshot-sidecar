@@ -43,11 +43,15 @@ Small Go binary, one file per concern:
   sync may commit.
 - `gitmerge.go` — `reconcile`: merge base, per-path change sets, conflict
   detection, conflict branch push, per-commit replay (tree/commit objects
-  built directly — go-git has no rebase), and the verified working-tree
-  checkout. See README "Sync" and "Conflict rule".
+  built directly — go-git has no rebase), and the guarded working-tree
+  checkout (rename-away + check, hard-link placement, untracked obstructions
+  moved to `.git/snapshot-sidecar-preserved`). Content-level stops are
+  `errWorktreeChanged`/`errBlocked` — reported, never fatal to restore. See
+  README "Sync" and "Conflict rule".
 - `gitindex.go` — sharing `.git` with the git CLI: `openRepo` (atomic index
-  writes via a billy wrapper) and `lockIndex` (`.git/index.lock`). Always
-  open the repository through `openRepo`.
+  and ref writes via a billy wrapper that hides ReadAndWriteCapability) and
+  `lockIndex` (`.git/index.lock`). Always open the repository through
+  `openRepo`.
 - `otel.go` — OpenTelemetry: SDK setup (OTLP/HTTP, off unless
   `OTEL_EXPORTER_OTLP_ENDPOINT` is set), the shared instrument set (`tel`),
   attribute keys, and the `withTrigger`/`triggerFrom` context tag that tells

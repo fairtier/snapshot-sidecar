@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +13,7 @@ import (
 	"github.com/go-git/go-billy/v6/osfs"
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/object"
 )
 
@@ -46,13 +46,6 @@ func readFile(t *testing.T, dir, name string) string {
 		t.Fatalf("read %s: %v", name, err)
 	}
 	return string(data)
-}
-
-func assertMissing(t *testing.T, dir, name string) {
-	t.Helper()
-	if _, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(name))); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("%s exists on disk (err=%v), want it gone", name, err)
-	}
 }
 
 func localHead(t *testing.T, b *gitBackend) plumbing.Hash {
@@ -265,33 +258,171 @@ func TestSyncReaderPullsAroundUncommittedEdits(t *testing.T) {
 	}
 }
 
-// …but not over them: an incoming change to an edited path blocks the sync
-// and leaves the file alone.
-func TestSyncReaderBlockedBySameFileEdit(t *testing.T) {
-	remote, seedHead := seededRemote(t)
+// …and over them only by moving them aside: a reader authors nothing, so an
+// edit of its own to a path the remote changed is preserved, not published,
+// and does not hold back the rest of the pull.
+func TestSyncReaderPreservesItsEditOfAChangedPath(t *testing.T) {
+	remote, _ := seededRemote(t)
 	dir := t.TempDir()
 	b := mustBackend(t, testCfg(dir, remote))
 
 	writeFile(t, dir, "README.md", "local edit\n")
 	w := newWriter(t, remote)
-	w.commitFiles(map[string]string{"README.md": "remote edit\n", "x.txt": "x\n"}, "remote edit")
+	remoteCommit := w.commitFiles(map[string]string{"README.md": "remote edit\n", "x.txt": "x\n"}, "remote edit")
 	w.push()
 
-	if got := mustSync(t, b); got != "blocked" {
-		t.Fatalf("sync result = %q, want blocked", got)
+	if got := mustSync(t, b); got != "pulled" {
+		t.Fatalf("sync result = %q, want pulled", got)
 	}
-	if got := readFile(t, dir, "README.md"); got != "local edit\n" {
-		t.Errorf("README.md = %q, the local edit was overwritten", got)
+	if got := readFile(t, dir, "README.md"); got != "remote edit\n" {
+		t.Errorf("README.md = %q, want the remote version", got)
 	}
-	assertMissing(t, dir, "x.txt") // nothing is written when one path blocks
-	if got := localHead(t, b); got != seedHead {
-		t.Errorf("head moved to %s", got)
+	if got := readFile(t, dir, "x.txt"); got != "x\n" {
+		t.Errorf("x.txt = %q", got)
 	}
+	if got := localHead(t, b); got != remoteCommit {
+		t.Errorf("head = %s, want %s", got, remoteCommit)
+	}
+	assertPreserved(t, b, dir, "README.md", "local edit\n")
+	if got := readRemoteFile(t, remote, "main", "README.md"); got != "remote edit\n" {
+		t.Errorf("a reader published its edit: %q", got)
+	}
+}
+
+// A writer does not move its own edits aside: a tracked file edited after
+// the sync committed is put back and the sync stops, to commit it next time.
+func TestCheckoutWriterStopsOnTrackedEdit(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+
+	from := flatTree{"one": blobEntry(t, b, "1\n"), "two": blobEntry(t, b, "2\n")}
+	to := flatTree{"one": blobEntry(t, b, "1b\n"), "two": blobEntry(t, b, "2b\n")}
+	writeFile(t, dir, "one", "1b\n")     // already at the new version
+	writeFile(t, dir, "two", "edited\n") // neither
+	err := b.checkout(from, to, b.newAside())
+	var changed errWorktreeChanged
+	if !errors.As(err, &changed) || changed.path != "two" {
+		t.Fatalf("checkout err = %v, want errWorktreeChanged{two}", err)
+	}
+	if got := readFile(t, dir, "two"); got != "edited\n" {
+		t.Errorf("two = %q, overwritten", got)
+	}
+
+	writeFile(t, dir, "two", "2\n")
+	if err := b.checkout(from, to, b.newAside()); err != nil {
+		t.Fatalf("checkout: %v", err)
+	}
+	if readFile(t, dir, "one") != "1b\n" || readFile(t, dir, "two") != "2b\n" {
+		t.Error("checkout did not reach the new version")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, ".git", checkoutTmpDir)); len(entries) != 0 {
+		t.Errorf("temp files left: %v", entries)
+	}
+}
+
+// ── obstructions git does not track ──────────────────────────────────────────
+
+// An ignored file (the platform's rill.yaml) where the remote adds a tracked
+// file: moved aside, the remote version written, nothing stuck.
+func TestSyncMovesIgnoredFileAsideForRemoteFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  func(dir, remote string) envConfig
+	}{{"writer", writerCfg}, {"reader", testCfg}} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote, _ := seededRemote(t)
+			dir := t.TempDir()
+			b := mustBackend(t, tc.cfg(dir, remote))
+			writeFile(t, dir, "rill.yaml", "platform copy\n") // ignored by the seed
+
+			w := newWriter(t, remote)
+			forced := commitForced(t, w, "rill.yaml", "committed through the API\n")
+
+			if got := mustSync(t, b); got != "pulled" {
+				t.Fatalf("sync result = %q, want pulled", got)
+			}
+			if got := readFile(t, dir, "rill.yaml"); got != "committed through the API\n" {
+				t.Errorf("rill.yaml = %q", got)
+			}
+			if got := localHead(t, b); got != forced {
+				t.Errorf("head = %s, want %s", got, forced)
+			}
+			assertPreserved(t, b, dir, "rill.yaml", "platform copy\n")
+		})
+	}
+}
+
+// An ignored file where the remote adds a directory must not fail restore
+// (that kept the pod from starting).
+func TestRestoreWithIgnoredFileWhereRemoteAddsDirectory(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	mustBackend(t, testCfg(dir, remote))
+	writeFile(t, dir, "x.db", "duckdb file\n") // ignored by *.db
+
+	w := newWriter(t, remote)
+	commitForced(t, w, "x.db/readme.txt", "a directory now\n")
+
+	if err := restoreGit(t.Context(), testLogger(), testCfg(dir, remote)); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := readFile(t, dir, "x.db/readme.txt"); got != "a directory now\n" {
+		t.Errorf("x.db/readme.txt = %q", got)
+	}
+	b := mustBackend(t, testCfg(dir, remote))
+	mustSync(t, b) // loads nothing new, but the record is per process: check disk
+	entries, err := filepath.Glob(filepath.Join(dir, ".git", preservedDir, "*", "x.db"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("preserved x.db: %v %v", entries, err)
+	}
+	if data, _ := os.ReadFile(entries[0]); string(data) != "duckdb file\n" {
+		t.Errorf("preserved x.db = %q", data)
+	}
+}
+
+// A tracked directory turning into a file, with an empty subdirectory and an
+// ignored file left in it.
+func TestSyncDirectoryBecomesFileWithLeftovers(t *testing.T) {
+	remote, _ := seededRemote(t)
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"a/b.yaml": "b\n"}, "dir a")
+	w.push()
+	dir := t.TempDir()
+	b := mustBackend(t, testCfg(dir, remote))
+	if err := os.MkdirAll(filepath.Join(dir, "a", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "a/cache.db", "ignored\n")
+
+	wt, err := w.repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Remove("a/b.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(w.dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	w.commitFiles(map[string]string{"a": "a file now\n"}, "a becomes a file")
+	w.push()
+
+	if got := mustSync(t, b); got != "pulled" {
+		t.Fatalf("sync result = %q, want pulled", got)
+	}
+	if got := readFile(t, dir, "a"); got != "a file now\n" {
+		t.Errorf("a = %q", got)
+	}
+	// The leftover directory is preserved whole, ignored file included.
 	b.stateMu.Lock()
-	lastErr := b.state.LastError
+	p := b.state.LastPreserved
 	b.stateMu.Unlock()
-	if !strings.Contains(lastErr, "README.md") {
-		t.Errorf("lastError = %q, want it to name README.md", lastErr)
+	if p == nil || !slices.Equal(p.Paths, []string{"a"}) {
+		t.Fatalf("lastPreserved = %+v, want [a]", p)
+	}
+	if got := readFile(t, dir, p.Dir+"/a/cache.db"); got != "ignored\n" {
+		t.Errorf("preserved a/cache.db = %q", got)
 	}
 }
 
@@ -577,55 +708,185 @@ func TestIndexLockHeldByAnotherProcess(t *testing.T) {
 	}
 }
 
-// ── checkout ─────────────────────────────────────────────────────────────────
+// ── odd histories and file kinds ─────────────────────────────────────────────
 
-// checkout writes nothing when one path holds neither version, and finishes
-// a checkout that died half-way (paths already at the new version).
-func TestCheckoutVerifiesBeforeWriting(t *testing.T) {
+// Unrelated histories (a clone that saved an import of its own before ever
+// seeing the remote): files only the clone has are added, files both have
+// with different content keep the remote version.
+func TestReconcileUnrelatedHistories(t *testing.T) {
 	remote, _ := seededRemote(t)
 	dir := t.TempDir()
-	b := mustBackend(t, testCfg(dir, remote))
+	b := mustBackend(t, writerCfg(dir, remote))
 
-	blob := func(content string) treeEntry {
-		obj := b.repo.Storer.NewEncodedObject()
-		obj.SetType(plumbing.BlobObject)
-		wr, _ := obj.Writer()
-		_, _ = wr.Write([]byte(content))
-		_ = wr.Close()
-		h, err := b.repo.Storer.SetEncodedObject(obj)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return treeEntry{Mode: 0o100644, Hash: h}
+	// Replace the clone's history with an unrelated root commit.
+	root, err := b.writeCommit(mustTree(t, b, flatTree{
+		"README.md": blobEntry(t, b, "clone readme\n"),
+		"mine.yaml": blobEntry(t, b, "mine\n"),
+	}), plumbing.ZeroHash, *b.signature(), "unrelated import")
+	if err != nil {
+		t.Fatal(err)
 	}
-	from := flatTree{"one": blob("1\n"), "two": blob("2\n")}
-	to := flatTree{"one": blob("1b\n"), "two": blob("2b\n")}
+	c, err := b.repo.CommitObject(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ParentHashes = nil
+	obj := b.repo.Storer.NewEncodedObject()
+	if err := c.Encode(obj); err != nil {
+		t.Fatal(err)
+	}
+	root, err = b.repo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.wt.Reset(&git.ResetOptions{Mode: git.MixedReset, Commit: root}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "README.md", "clone readme\n")
+	writeFile(t, dir, "mine.yaml", "mine\n")
 
-	writeFile(t, dir, "one", "1b\n")     // already at the new version
-	writeFile(t, dir, "two", "edited\n") // neither
-	err := b.checkout(from, to)
-	var changed errWorktreeChanged
-	if !errors.As(err, &changed) || changed.path != "two" {
-		t.Fatalf("checkout err = %v, want errWorktreeChanged{two}", err)
+	if got := mustSync(t, b); got != "conflict" {
+		t.Fatalf("sync result = %q, want conflict", got)
 	}
-	if got := readFile(t, dir, "two"); got != "edited\n" {
-		t.Errorf("two = %q, overwritten", got)
+	if got := readRemoteFile(t, remote, "main", "README.md"); got != "# project\n" {
+		t.Errorf("README on main = %q, want the remote version", got)
+	}
+	if got := readRemoteFile(t, remote, "main", "mine.yaml"); got != "mine\n" {
+		t.Errorf("mine.yaml on main = %q", got)
+	}
+}
+
+// Symlinks and the executable bit travel through a reconcile.
+func TestReconcileSymlinkAndExecutable(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+
+	writeFile(t, dir, "local.yaml", "l\n")
+	w := newWriter(t, remote)
+	writeFile(t, w.dir, "run.sh", "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(w.dir, "run.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("README.md", filepath.Join(w.dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	w.commitFiles(map[string]string{}, "script and link")
+	w.push()
+
+	if got := mustSync(t, b); got != "rebased" {
+		t.Fatalf("sync result = %q, want rebased", got)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "run.sh"))
+	if err != nil || fi.Mode().Perm()&0o100 == 0 {
+		t.Errorf("run.sh not executable: %v %v", fi, err)
+	}
+	if target, err := os.Readlink(filepath.Join(dir, "link")); err != nil || target != "README.md" {
+		t.Errorf("link = %q, %v", target, err)
+	}
+	if state := b.refreshState(); state != "in-sync" {
+		t.Errorf("state = %q, want in-sync", state)
+	}
+}
+
+// A conflict is recorded as soon as the local side is on its branch, even if
+// the checkout then cannot run (here: another process holds the index lock).
+func TestConflictRecordedEvenIfCheckoutStops(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+
+	writeFile(t, dir, "README.md", "app\n")
+	if _, err := b.commitDirty(t.Context(), "save"); err != nil {
+		t.Fatal(err)
+	}
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"README.md": "console\n"}, "console")
+	w.push()
+	if err := os.WriteFile(filepath.Join(dir, ".git", "index.lock"), nil, 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	writeFile(t, dir, "two", "2\n")
-	if err := b.checkout(from, to); err != nil {
-		t.Fatalf("checkout: %v", err)
+	if got := mustSync(t, b); got != "skipped" {
+		t.Fatalf("sync result = %q, want skipped", got)
 	}
-	if readFile(t, dir, "one") != "1b\n" || readFile(t, dir, "two") != "2b\n" {
-		t.Error("checkout did not reach the new version")
+	if got := readFile(t, dir, "README.md"); got != "app\n" {
+		t.Errorf("README.md = %q, changed while the index was locked", got)
 	}
-	if entries, _ := os.ReadDir(filepath.Join(dir, ".git", checkoutTmpDir)); len(entries) != 0 {
-		t.Errorf("temp files left: %v", entries)
+	b.stateMu.Lock()
+	c := b.state.LastConflict
+	b.stateMu.Unlock()
+	if c == nil {
+		t.Fatal("conflict not recorded")
+	}
+	if got := readRemoteFile(t, remote, c.Branch, "README.md"); got != "app\n" {
+		t.Errorf("conflict branch README = %q", got)
+	}
+}
+
+// commitForced commits a path the repo's .gitignore matches, as an API that
+// writes through the git server (and never reads .gitignore) can.
+func commitForced(t *testing.T, w *writer, name, content string) plumbing.Hash {
+	t.Helper()
+	writeFile(t, w.dir, name, content)
+	wt, err := w.repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Add(name); err != nil {
+		t.Fatalf("add %s: %v", name, err)
+	}
+	h, err := wt.Commit("api write", &git.CommitOptions{
+		Author: &object.Signature{Name: "API", Email: "api@example.com"},
+	})
+	if err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	w.push()
+	return h
+}
+
+func blobEntry(t *testing.T, b *gitBackend, content string) treeEntry {
+	t.Helper()
+	obj := b.repo.Storer.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	wr, err := obj.Writer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wr.Write([]byte(content))
+	_ = wr.Close()
+	h, err := b.repo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return treeEntry{Mode: filemode.Regular, Hash: h}
+}
+
+func mustTree(t *testing.T, b *gitBackend, ft flatTree) plumbing.Hash {
+	t.Helper()
+	h, err := b.writeTree(ft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func assertPreserved(t *testing.T, b *gitBackend, dir, path, content string) {
+	t.Helper()
+	b.stateMu.Lock()
+	p := b.state.LastPreserved
+	b.stateMu.Unlock()
+	if p == nil || !slices.Contains(p.Paths, path) {
+		t.Fatalf("lastPreserved = %+v, want %s in it", p, path)
+	}
+	if got := readFile(t, dir, p.Dir+"/"+path); got != content {
+		t.Errorf("preserved %s = %q, want %q", path, got, content)
 	}
 }
 
 // go-git's index write goes to a temp file and replaces .git/index only on
-// Close, so a concurrent reader (the git CLI) never sees a half-written index.
+// Close, only when complete, and with git's 0644 mode.
 func TestIndexWriteIsAtomic(t *testing.T) {
 	remote, _ := seededRemote(t)
 	dir := t.TempDir()
@@ -635,44 +896,43 @@ func TestIndexWriteIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	fsys := atomicIndexFS{osfs.New(filepath.Join(dir, ".git"), osfs.WithBoundOS())}
+
+	// A truncated index (a failed encode still gets closed) is discarded.
 	f, err := fsys.Create("index")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Write([]byte("partial")); err != nil {
+	if _, err := f.Write(before[:len(before)/2]); err != nil {
 		t.Fatal(err)
 	}
-	mid, err := os.ReadFile(indexPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(mid) != string(before) {
+	if mid, _ := os.ReadFile(indexPath); string(mid) != string(before) {
 		t.Fatal("index replaced before Close")
 	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
+	if err := f.Close(); err == nil {
+		t.Fatal("Close accepted a truncated index")
 	}
-	if got, _ := os.ReadFile(indexPath); string(got) != "partial" {
-		t.Fatalf("index after Close = %q", got)
+	if got, _ := os.ReadFile(indexPath); string(got) != string(before) {
+		t.Fatal("a truncated index replaced the good one")
 	}
 
-	// And the backend's own handle uses it: a save leaves no temp file.
-	if err := os.WriteFile(indexPath, before, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// The backend's own handle goes through the wrapper: a save writes a
+	// valid 0644 index and leaves no temp file.
 	writeFile(t, dir, "x.yaml", "x\n")
 	if status := trigger(t, b); status != "created" {
 		t.Fatalf("save = %q", status)
 	}
-	entries, err := os.ReadDir(filepath.Join(dir, ".git"))
+	fi, err := os.Stat(indexPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "index.snapshot-sidecar-") {
-			t.Errorf("temp index left: %s", e.Name())
-		}
+	if fi.Mode().Perm() != 0o644 {
+		t.Errorf("index mode = %v, want 0644", fi.Mode().Perm())
+	}
+	if err := verifyIndexFile(fsys, "index"); err != nil {
+		t.Errorf("index after save: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, ".git", checkoutTmpDir)); len(entries) != 0 {
+		t.Errorf("temp files left: %v", entries)
 	}
 }

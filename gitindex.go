@@ -13,21 +13,30 @@ package main
 //   - a CLI that refreshed the old index renames it over the one go-git just
 //     wrote, so the index silently goes back to the previous state.
 //
-// Neither can corrupt the project — every save stages the whole working tree
-// before it commits, so a stale index only costs an empty commit attempt — but
-// both are avoidable. openRepo makes go-git's index writes atomic (temp file +
-// rename), and lockIndex holds index.lock around every index write the sidecar
-// makes, so the CLI's opportunistic refresh backs off instead of racing it.
-// Objects and refs need nothing: go-git writes both through temp files and
-// renames, and the CLI's `git status` writes neither.
+// go-git writes ref files (HEAD, refs/...) in place too, so a CLI reading the
+// branch at that moment sees an empty file ("your current branch appears to
+// be broken").
+//
+// None of this can corrupt the project — every save stages the whole working
+// tree before it commits, so a stale index only costs an empty commit attempt
+// — but all of it is avoidable. openRepo makes go-git's index and ref writes
+// atomic (temp file + rename), and lockIndex holds index.lock around every
+// index write the sidecar makes, so the CLI's opportunistic refresh backs off
+// instead of racing it. Objects need nothing: go-git writes them through temp
+// files and renames, as it does packed-refs.
 
 import (
+	"bytes"
+	"crypto/sha1" //nolint:gosec // git's index checksum, not a security use
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/go-git/go-billy/v6"
@@ -38,7 +47,7 @@ import (
 )
 
 // openRepo opens the repository at dir (a working tree with a .git
-// directory) with atomic index writes.
+// directory) with atomic index and ref writes.
 func openRepo(dir string) (*git.Repository, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -55,23 +64,44 @@ func openRepo(dir string) (*git.Repository, error) {
 	return git.Open(storage, osfs.New(abs, osfs.WithBoundOS()))
 }
 
-// atomicIndexFS hands go-git a temp file when it creates "index" and renames
-// it into place on Close.
+// atomicIndexFS hands go-git a temp file when it creates the index or a ref
+// and renames it into place on Close.
+//
+// go-git updates a ref by truncating and rewriting it in place when the
+// filesystem reports billy.ReadAndWriteCapability, and through Create when it
+// does not; Capabilities hides that one capability so refs come through
+// Create. The compare-and-swap go-git then does is a read before the write
+// instead of under a file lock — the sidecar is the only go-git writer of
+// this repository and serializes its own writes (busyMu).
 type atomicIndexFS struct{ billy.Filesystem }
 
 func (f atomicIndexFS) Create(name string) (billy.File, error) {
-	if path.Clean(filepath.ToSlash(name)) != "index" {
+	clean := path.Clean(filepath.ToSlash(name))
+	isIndex := clean == "index"
+	if !isIndex && clean != "HEAD" && !strings.HasPrefix(clean, "refs/") {
 		return f.Filesystem.Create(name)
 	}
-	tmp, err := f.TempFile("", "index.snapshot-sidecar-")
+	// Next to the checkout's temp files: same filesystem, cleaned at start.
+	if err := f.MkdirAll(checkoutTmpDir, 0o755); err != nil {
+		return nil, err
+	}
+	tmp, err := f.TempFile(checkoutTmpDir, "write-")
 	if err != nil {
 		return nil, err
 	}
-	return &renameOnClose{File: tmp, fs: f.Filesystem, target: name}, nil
+	if !isIndex {
+		if err := f.MkdirAll(path.Dir(clean), 0o755); err != nil {
+			_ = f.Remove(tmp.Name())
+			return nil, err
+		}
+	}
+	return &renameOnClose{File: tmp, fs: f, target: name, isIndex: isIndex}, nil
 }
 
 // Capabilities and Chmod are forwarded: go-git type-asserts for them.
-func (f atomicIndexFS) Capabilities() billy.Capability { return billy.Capabilities(f.Filesystem) }
+func (f atomicIndexFS) Capabilities() billy.Capability {
+	return billy.Capabilities(f.Filesystem) &^ billy.ReadAndWriteCapability
+}
 
 func (f atomicIndexFS) Chmod(name string, mode os.FileMode) error {
 	if c, ok := f.Filesystem.(billy.Chmod); ok {
@@ -80,22 +110,82 @@ func (f atomicIndexFS) Chmod(name string, mode os.FileMode) error {
 	return nil
 }
 
+// renameOnClose replaces the target on Close only with a complete file.
+// go-git closes the file even after a failed write (a deferred Close), so
+// Close must not trust that it was handed a whole one: a write error, or an
+// index whose trailing checksum does not match its content, is discarded and
+// the old file stays.
 type renameOnClose struct {
 	billy.File
-	fs     billy.Filesystem
-	target string
+	fs       atomicIndexFS
+	target   string
+	isIndex  bool
+	writeErr error
+}
+
+func (r *renameOnClose) Write(p []byte) (int, error) {
+	n, err := r.File.Write(p)
+	if err != nil && r.writeErr == nil {
+		r.writeErr = err
+	}
+	return n, err
 }
 
 func (r *renameOnClose) Close() error {
-	if err := r.File.Close(); err != nil {
-		_ = r.fs.Remove(r.Name())
-		return err
+	tmp := r.Name()
+	err := r.writeErr
+	if err == nil {
+		if s, ok := r.File.(interface{ Sync() error }); ok {
+			err = s.Sync()
+		}
 	}
-	if err := r.fs.Rename(r.Name(), r.target); err != nil {
-		_ = r.fs.Remove(r.Name())
-		return err
+	if cerr := r.File.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && r.isIndex {
+		err = verifyIndexFile(r.fs, tmp)
+	}
+	if err == nil {
+		// billy creates temp files 0600; git writes these 0644, and the app
+		// may run git as another user of the same group.
+		err = r.fs.Chmod(tmp, 0o644)
+	}
+	if err == nil {
+		err = r.fs.Rename(tmp, r.target)
+	}
+	if err != nil {
+		_ = r.fs.Remove(tmp)
+		return fmt.Errorf("write %s: %w", r.target, err)
 	}
 	return nil
+}
+
+// verifyIndexFile checks the "DIRC" signature and the trailing checksum
+// (SHA-1, or SHA-256 in a sha256 repository) over the rest of the file.
+func verifyIndexFile(fsys billy.Filesystem, name string) error {
+	f, err := fsys.Open(name)
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil {
+		return err
+	}
+	if len(data) < 12 || string(data[:4]) != "DIRC" {
+		return errors.New("incomplete index: bad header")
+	}
+	if n := len(data) - sha1.Size; n >= 12 {
+		if sum := sha1.Sum(data[:n]); bytes.Equal(sum[:], data[n:]) {
+			return nil
+		}
+	}
+	if n := len(data) - sha256.Size; n >= 12 {
+		if sum := sha256.Sum256(data[:n]); bytes.Equal(sum[:], data[n:]) {
+			return nil
+		}
+	}
+	return errors.New("incomplete index: checksum mismatch")
 }
 
 // staleIndexLock is how old .git/index.lock must be before it is taken for

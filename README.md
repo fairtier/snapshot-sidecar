@@ -167,6 +167,7 @@ events, not errors — only real failures set the span's error status.
 | `snapshot.archive.files`   | histogram | `snapshot.backend` (s3)                       |
 | `snapshot.git.state`       | gauge     | `snapshot.git.state` (1 for the current state, 0 for the others) |
 | `snapshot.git.conflicts`   | counter   | — (one per reconcile where both sides changed a path) |
+| `snapshot.git.preserved`   | counter   | — (paths moved aside into `.git/snapshot-sidecar-preserved`) |
 
 `error.type` is only attached on failure. The histograms' counts carry the
 rates — e.g. `snapshot.save.duration` by `snapshot.status` gives created vs
@@ -254,26 +255,49 @@ remote moved:
    A path changed on both sides to different content — or a local file where
    the remote now has a directory, or the other way round — is a
    **conflict**: see [Conflict rule](#conflict-rule).
-3. Move the working tree from the old head to the new one, touching only the
-   paths that differ, each written to a temp file inside `.git` and renamed
-   into place (the app's file watcher only sees whole files). Before writing
-   anything, every such path is checked to still hold its old (or already its
-   new) version; if one holds anything else, the app is editing it right now,
-   and the sync stops untouched with result `blocked` — the next tick
-   commits that edit and tries again.
-4. Move the branch and the index, and plain-push. The new head descends from
-   the remote head, so this is a fast-forward unless the remote moved again,
-   in which case the next tick repeats the reconcile.
+3. Take `.git/index.lock`, then move the working tree from the old head to
+   the new one, touching only the paths that differ.
+   - A writer first checks every tracked path to still hold its old (or
+     already its new) version. If one holds anything else, the app is
+     editing it right now: the sync stops before writing anything, with
+     result `blocked`, and the next tick commits that edit and tries again.
+   - Each path is then replaced on its own: whatever is there is first
+     renamed into `.git` and checked there (the app can no longer change it),
+     and the new version, written to a temp file inside `.git`, is placed
+     with a hard link, which fails rather than replace a file the app created
+     in between. The app's file watcher only ever sees whole files.
+   - Content in the way that git does not track — an ignored or untracked
+     file at (or above) a path the new tree adds, an ignored file left in a
+     directory that becomes a file — is **moved aside** into
+     `.git/snapshot-sidecar-preserved/<timestamp>/<path>` rather than
+     blocking the sync forever (nothing could ever commit it away). Reported
+     as `lastPreserved` and counted in `snapshot.git.preserved`; never
+     deleted automatically. This happens, for example, when someone commits
+     a file the repo's `.gitignore` covers through an API that does not read
+     `.gitignore`.
+4. Move the branch and the index, release the lock, and plain-push. The new
+   head descends from the remote head, so this is a fast-forward unless the
+   remote moved again, in which case the next tick repeats the reconcile. A
+   push that fails for another reason leaves the commits local (`lastError`)
+   for the next save or sync.
 
-A reader skips step 1: its uncommitted edits stay uncommitted, and it pulls
-around them as long as the incoming change touches other paths. An incoming
-change to a path it has edited blocks its sync (result `blocked`, `lastError`
-names the path) until the edit is gone.
+A reader skips step 1 and never commits. Its uncommitted edits on paths the
+remote did not change stay as they are. An edit of its own to a path the
+remote did change is moved aside like untracked content (a reader authors
+nothing, so this is never someone's work to publish) and the pull goes on.
+
+Every step that stops for a reason a later attempt can clear (an edit in
+progress, a failed write in the working tree, the conflict branch not
+reaching the remote) is the result `blocked` with `lastError`, not a failure:
+`restore` still exits 0 and the app starts; `serve` retries every interval.
+Only failing to reach the remote or to read the repository is an error. If
+the checkout stops half-way, the paths it already wrote hold the new version,
+which the next attempt accepts as done.
 
 `snapshot.sync.result`: `up-to-date`, `pulled` (fast-forward), `rebased`
 (local commits replayed), `conflict`, `blocked`, `skipped` (remote did not
-move but local commits are unpushed — that is save's job — or a lock was
-held).
+move but local commits are unpushed — that is save's job — or
+`.git/index.lock` was held).
 
 ### Conflict rule
 
@@ -282,7 +306,10 @@ When a path changed on both sides:
 1. The local head is pushed to `conflict/<branch>/<short sha>` **first**. It
    holds every conflicting path in its local version (and the rest of the
    local state). If that push fails, nothing else happens and the sync
-   retries.
+   retries. The conflict is recorded as soon as this push succeeded, so it is
+   on record even if the checkout is interrupted. (An attempt that then
+   stops and is retried after a new local edit pushes a second branch; old
+   conflict branches are never deleted by the sidecar.)
 2. The tracked branch keeps the **remote** version of each conflicting path;
    every other local change is replayed as usual. The working tree follows.
 3. The conflict is recorded in `/debug/sync-status` as `lastConflict` (time,
@@ -298,17 +325,30 @@ would silently undo a save someone was told had landed. The local version is
 one branch away, in the git server's UI, to copy back by whoever owns the
 edit. No resolution needs shell access.
 
+One thing the rule cannot prevent: an editor that still has the file open
+with the local version (Rill Developer's code editor does) writes it again
+on the next keystroke there, and that write is an ordinary new edit, saved
+as such.
+
 ### Sharing `.git` with the git CLI
 
 The app may run git on the same repository (e.g. a `git status` in its UI).
-go-git writes `.git/index` in place and ignores git's lock, so a concurrent
-CLI could read a half-written index or rename a stale refresh over a new one.
-The sidecar therefore writes the index through a temp file + rename, and holds
-`.git/index.lock` (O_EXCL, like git) around every index write; the CLI's
-opportunistic refresh backs off while it is held. A lock held by another
-process makes a save return `busy` (after a 2 s wait); a lock older than two
-minutes is a killed process's leftover and is removed. Objects and refs need
-no guard: go-git writes both through temp files and renames.
+go-git writes `.git/index` and ref files (`HEAD`, `refs/…`) in place and
+ignores git's lock, so a concurrent CLI could read a half-written index or an
+empty branch ref, or rename a stale index refresh over a new one. The sidecar
+therefore opens the repository through a filesystem wrapper that writes the
+index and refs to a temp file and renames it into place (an index is only
+renamed if its trailing checksum matches; the old one stays otherwise), and
+holds `.git/index.lock` (O_EXCL, like git) around every index write and
+checkout; the CLI's opportunistic refresh backs off while it is held. A lock
+held by another process makes a save return `busy` and a sync `skipped`
+(after a 2 s wait). A lock older than two minutes is taken for a killed
+process's leftover and removed — a human's `git commit` that keeps its
+editor open longer than that loses its lock and fails. Objects and
+packed-refs need no guard: go-git writes them through temp files and renames.
+Under a stress test (sync and save in a loop while `git status`,
+`git rev-parse HEAD` and `git log` run continuously on the same `.git`) the
+CLI saw no errors and `git fsck --strict` stayed clean.
 
 ### Sync status
 
@@ -318,6 +358,8 @@ remote as JSON:
 ```json
 {"state": "in-sync", "head": "…", "remoteHead": "…", "lastFetch": "…",
  "lastSyncResult": "conflict",
+ "lastPreserved": {"at": "…", "dir": ".git/snapshot-sidecar-preserved/…",
+                   "paths": ["rill.yaml"]},
  "lastConflict": {"at": "…", "branch": "conflict/main/0123456789ab",
                   "localHead": "…", "remoteHead": "…",
                   "paths": ["dashboards/d.yaml"], "resolution": "remote"}}

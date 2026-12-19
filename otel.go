@@ -76,6 +76,7 @@ type telemetry struct {
 	archiveSize     metric.Int64Histogram
 	archiveFiles    metric.Int64Histogram
 	conflicts       metric.Int64Counter
+	preserved       metric.Int64Counter
 }
 
 func newTelemetry() *telemetry {
@@ -115,6 +116,12 @@ func newTelemetry() *telemetry {
 		metric.WithDescription("Reconciles where both sides changed the same path (git backend): "+
 			"the local side was pushed to a conflict branch, the remote side kept."),
 		metric.WithUnit("{conflict}"),
+	))
+	t.preserved = mustHistogram(t.meter.Int64Counter(
+		"snapshot.git.preserved",
+		metric.WithDescription("Paths a sync moved aside into .git/snapshot-sidecar-preserved because "+
+			"untracked or ignored content (or a reader's own edit) stood where the remote version goes."),
+		metric.WithUnit("{path}"),
 	))
 
 	return t

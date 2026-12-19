@@ -97,6 +97,9 @@ type gitSyncState struct {
 	// across restarts. It is history, not state: the branch it names holds
 	// the local side, the tracked branch the remote side.
 	LastConflict *gitConflict `json:"lastConflict,omitempty"`
+	// LastPreserved is the last time a sync moved content git does not track
+	// out of the way of the remote version (see README "Sync").
+	LastPreserved *gitPreserved `json:"lastPreserved,omitempty"`
 }
 
 func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gitBackend, error) {
@@ -149,6 +152,7 @@ func newGitBackend(ctx context.Context, logger *slog.Logger, cfg envConfig) (*gi
 
 	b.repo, b.wt = repo, wt
 	b.loadConflict()
+	b.cleanTmp()
 
 	// snapshot.git.state is sampled from the live classifier. classify() is
 	// local-only (refs + worktree status), so collection stays cheap; skip it
@@ -703,9 +707,10 @@ func (b *gitBackend) saveReconcile(ctx context.Context) (string, error) {
 		return "", err
 	}
 	res, err := b.reconcile(ctx)
-	var changed errWorktreeChanged
 	switch {
-	case errors.As(err, &changed):
+	case errors.Is(err, errIndexLocked):
+		return "busy", nil
+	case isBlocked(err):
 		b.setLastError(err)
 		return "remote_changed", nil
 	case err != nil:
@@ -912,16 +917,15 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 
 	res, rerr := b.reconcile(ctx)
 	defer b.refreshState()
-	var changed errWorktreeChanged
 	switch {
-	case errors.As(rerr, &changed):
+	case errors.Is(rerr, errIndexLocked):
+		span.AddEvent("sync skipped: " + rerr.Error())
+		return nil
+	case isBlocked(rerr):
 		result = "blocked"
 		span.AddEvent("sync blocked: " + rerr.Error())
 		b.logger.Info("sync blocked", "reason", rerr.Error())
 		b.setLastError(rerr)
-		return nil
-	case errors.Is(rerr, errIndexLocked):
-		span.AddEvent("sync skipped: " + rerr.Error())
 		return nil
 	case rerr != nil:
 		b.setLastError(rerr)
@@ -935,7 +939,9 @@ func (b *gitBackend) syncOnce(ctx context.Context) (err error) {
 	if res.Pushed && res.Result != "pulled" {
 		b.state.LastSave = now
 	}
-	b.state.LastError = ""
+	if res.Pushed {
+		b.state.LastError = ""
+	}
 	b.stateMu.Unlock()
 	b.logger.Info("synced with remote", "result", res.Result, "head", res.Head.String(), "pushed", res.Pushed)
 	return nil

@@ -747,10 +747,14 @@ func (b *gitBackend) commitDirty(ctx context.Context, what string) (bool, error)
 		return false, fmt.Errorf("add: %w", err)
 	}
 	msg := "snapshot-sidecar: " + what + " " + time.Now().UTC().Format(time.RFC3339)
-	if _, err := b.wt.Commit(msg, &git.CommitOptions{Author: b.signature()}); err != nil {
+	h, err := b.wt.Commit(msg, &git.CommitOptions{Author: b.signature()})
+	if err != nil {
 		if errors.Is(err, git.ErrEmptyCommit) {
 			return false, nil
 		}
+		return false, fmt.Errorf("commit: %w", err)
+	}
+	if err := b.expectRef(plumbing.HEAD, h); err != nil {
 		return false, fmt.Errorf("commit: %w", err)
 	}
 	span.AddEvent("commit created")

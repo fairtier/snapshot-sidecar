@@ -261,20 +261,34 @@ remote moved:
      already its new) version. If one holds anything else, the app is
      editing it right now: the sync stops before writing anything, with
      result `blocked`, and the next tick commits that edit and tries again.
-   - Each path is then replaced on its own: whatever is there is first
-     renamed into `.git` and checked there (the app can no longer change it),
-     and the new version, written to a temp file inside `.git`, is placed
-     with a hard link, which fails rather than replace a file the app created
-     in between. The app's file watcher only ever sees whole files.
-   - Content in the way that git does not track — an ignored or untracked
-     file at (or above) a path the new tree adds, an ignored file left in a
-     directory that becomes a file — is **moved aside** into
-     `.git/snapshot-sidecar-preserved/<timestamp>/<path>` rather than
-     blocking the sync forever (nothing could ever commit it away). Reported
-     as `lastPreserved` and counted in `snapshot.git.preserved`; never
-     deleted automatically. This happens, for example, when someone commits
-     a file the repo's `.gitignore` covers through an API that does not read
-     `.gitignore`.
+   - Each path is then replaced on its own. The new version is written to a
+     temp file inside `.git` first. Whatever is at the path is then renamed
+     into this checkout's preserved directory (below) and judged there, where
+     the app can no longer change it: content that is the old or new version
+     is deleted, anything else stays preserved. Last, the new version is
+     placed with a hard link, which fails rather than replace a file the app
+     created in between. So the app never reads a half-written file, but its
+     file watcher does see a path vanish for an instant and come back. A
+     crash or failure at any step leaves the old content either in place or
+     preserved, never only in a temp file (the temp directory is emptied at
+     start and only ever holds what the sidecar wrote itself). One window is
+     inherent: a write by a process that opened the file before it was moved
+     can land in the moved copy just before it is judged and deleted.
+   - **Ignored** content in the way — an ignored file at (or above) a path the
+     new tree adds, ignored files left in a directory that becomes a file —
+     is **moved aside** into `.git/snapshot-sidecar-preserved/<timestamp>/`
+     rather than blocking the sync forever (nothing could ever commit it
+     away). Reported as `lastPreserved` and counted in
+     `snapshot.git.preserved`; the directory is never cleaned automatically.
+     This happens when someone commits a path the repo's `.gitignore` covers
+     through an API that does not read `.gitignore`. If that path is one the
+     deployment overlays at start (a platform-managed config file), the
+     remote's version is served until the next restart overlays it again,
+     and on a writer the two then alternate on every restart — keep such
+     paths out of the repository.
+   - A **non-ignored** untracked file in the way on a writer is a file the app
+     created after the sync committed: the sync stops (`blocked`), the next
+     tick commits it, and the conflict rule puts it on a conflict branch.
 4. Move the branch and the index, release the lock, and plain-push. The new
    head descends from the remote head, so this is a fast-forward unless the
    remote moved again, in which case the next tick repeats the reconcile. A
@@ -282,9 +296,13 @@ remote moved:
    for the next save or sync.
 
 A reader skips step 1 and never commits. Its uncommitted edits on paths the
-remote did not change stay as they are. An edit of its own to a path the
-remote did change is moved aside like untracked content (a reader authors
-nothing, so this is never someone's work to publish) and the pull goes on.
+remote did not change stay as they are. An edit or file of its own in the way
+of the remote is moved aside like ignored content (a reader authors nothing,
+so this is never someone's work to publish) and the pull goes on.
+
+Ref moves (the commit, the branch reset, the conflict branch) are re-read
+after they are written, so a failed ref write surfaces as an error instead of
+being taken for done.
 
 Every step that stops for a reason a later attempt can clear (an edit in
 progress, a failed write in the working tree, the conflict branch not
@@ -338,7 +356,8 @@ ignores git's lock, so a concurrent CLI could read a half-written index or an
 empty branch ref, or rename a stale index refresh over a new one. The sidecar
 therefore opens the repository through a filesystem wrapper that writes the
 index and refs to a temp file and renames it into place (an index is only
-renamed if its trailing checksum matches; the old one stays otherwise), and
+renamed if its trailing checksum matches, or is all zeros under
+`index.skipHash`; the old one stays otherwise), and
 holds `.git/index.lock` (O_EXCL, like git) around every index write and
 checkout; the CLI's opportunistic refresh backs off while it is held. A lock
 held by another process makes a save return `busy` and a sync `skipped`
@@ -346,6 +365,10 @@ held by another process makes a save return `busy` and a sync `skipped`
 process's leftover and removed — a human's `git commit` that keeps its
 editor open longer than that loses its lock and fails. Objects and
 packed-refs need no guard: go-git writes them through temp files and renames.
+The wrapper takes no `<ref>.lock`, so a git CLI that updates refs (`git
+commit`, `git pull`) at the same moment as the sidecar can still lose one of
+the two updates — the CLI's `git status`, which only reads, is what the app
+runs.
 Under a stress test (sync and save in a loop while `git status`,
 `git rev-parse HEAD` and `git log` run continuously on the same `.git`) the
 CLI saw no errors and `git fsck --strict` stayed clean.

@@ -53,6 +53,7 @@ import (
 	gitconfig "github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	"github.com/go-git/go-git/v6/plumbing/format/gitignore"
 	"github.com/go-git/go-git/v6/plumbing/object"
 )
 
@@ -233,6 +234,7 @@ func (b *gitBackend) reconcile(ctx context.Context) (res reconcileResult, err er
 	}
 	a := b.newAside()
 	err = b.checkout(localTree, targetTree, a)
+	a.done()
 	b.recordPreserved(a)
 	if err != nil {
 		release()
@@ -245,6 +247,9 @@ func (b *gitBackend) reconcile(ctx context.Context) (res reconcileResult, err er
 	// MixedReset moves the branch and loads the index; the working tree
 	// already matches.
 	err = b.wt.Reset(&git.ResetOptions{Mode: git.MixedReset, Commit: target})
+	if err == nil {
+		err = b.expectRef(plumbing.HEAD, target)
+	}
 	release()
 	if err != nil {
 		return res, fmt.Errorf("move branch to %s: %w", target, err)
@@ -280,6 +285,9 @@ func (b *gitBackend) preserveLocal(ctx context.Context, local plumbing.Hash) (st
 	name := fmt.Sprintf("conflict/%s/%s", b.cfg.GitBranch, shortHash(local.String()))
 	ref := plumbing.NewBranchReferenceName(name)
 	if err := b.repo.Storer.SetReference(plumbing.NewHashReference(ref, local)); err != nil {
+		return "", fmt.Errorf("create %s: %w", name, err)
+	}
+	if err := b.expectRef(ref, local); err != nil {
 		return "", fmt.Errorf("create %s: %w", name, err)
 	}
 	spec := gitconfig.RefSpec(ref.String() + ":" + ref.String())
@@ -661,19 +669,59 @@ func (a *aside) dir() string {
 	return filepath.Join(git.GitDirName, preservedDir, a.stamp)
 }
 
-// keep moves the file or directory at abs (already outside the project
-// tree, or still at p) to the preserved directory under p.
-func (a *aside) keep(abs, p string) error {
+// move renames the file or directory at abs (path p in the project) into
+// the preserved directory and returns its new path. It counts as preserved
+// until discard says otherwise.
+func (a *aside) move(abs, p string) (string, error) {
 	dest := filepath.Join(a.b.cfg.ProjectDir, a.dir(), filepath.FromSlash(p))
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return fmt.Errorf("preserve %s: %w", p, err)
+		return "", fmt.Errorf("preserve %s: %w", p, err)
+	}
+	// Never rename over something already preserved.
+	for n := 1; ; n++ {
+		if _, err := os.Lstat(dest); errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		dest = filepath.Join(a.b.cfg.ProjectDir, a.dir(), filepath.FromSlash(p)) + fmt.Sprintf("~%d", n)
 	}
 	if err := os.Rename(abs, dest); err != nil {
-		return fmt.Errorf("preserve %s: %w", p, err)
+		return "", fmt.Errorf("preserve %s: %w", p, err)
 	}
 	a.paths = append(a.paths, p)
-	a.b.logger.Warn("moved aside to make room for the remote version", "path", p, "to", filepath.ToSlash(filepath.Join(a.dir(), p)))
-	return nil
+	return dest, nil
+}
+
+// discard drops p from the preserved set: its content was the old or new
+// version (removed, when moved is set), or it went back into place.
+func (a *aside) discard(moved, p string) {
+	if moved != "" {
+		_ = os.Remove(moved)
+		root := filepath.Join(a.b.cfg.ProjectDir, a.dir())
+		for d := filepath.Dir(moved); d != root && strings.HasPrefix(d, root); d = filepath.Dir(d) {
+			if os.Remove(d) != nil {
+				break // not empty
+			}
+		}
+	}
+	if i := slices.Index(a.paths, p); i >= 0 {
+		a.paths = slices.Delete(a.paths, i, i+1)
+	}
+}
+
+// done removes this checkout's preserved directory if nothing stayed in it,
+// and logs what did.
+func (a *aside) done() {
+	root := filepath.Join(a.b.cfg.ProjectDir, a.dir())
+	if len(a.paths) == 0 {
+		if !holdsFiles(root) {
+			_ = os.RemoveAll(root)
+		}
+		return
+	}
+	for _, p := range a.paths {
+		a.b.logger.Warn("moved aside to make room for the remote version",
+			"path", p, "to", filepath.ToSlash(filepath.Join(a.dir(), p)))
+	}
 }
 
 // checkout moves the working tree from tree from to tree to, touching only
@@ -743,6 +791,12 @@ func (b *gitBackend) checkout(from, to flatTree, a *aside) error {
 }
 
 // replacePath puts want (nil: nothing) at p, guarded as checkout describes.
+//
+// Order matters for what survives a failure or a crash at any point: the new
+// version is written to a temp file first; whatever is in the way is then
+// moved straight into this checkout's preserved directory (never into the
+// temp directory, which is cleaned at start) and judged there; only content
+// judged to be the old or new version is deleted.
 func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *aside) error {
 	var old *treeEntry
 	if e, ok := from[p]; ok {
@@ -753,71 +807,75 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 	}
 	target := b.diskPath(p)
 
-	// Every parent must be a real directory. A file or a symlink there is
-	// not tracked (a tracked one was deleted above, as the new tree cannot
-	// hold it): move it aside. Lstat, so a symlinked parent never leads a
-	// write outside the project directory.
-	if want != nil {
-		parts := strings.Split(p, "/")
-		for i := 1; i < len(parts); i++ {
-			d := strings.Join(parts[:i], "/")
-			fi, err := os.Lstat(b.diskPath(d))
-			if errors.Is(err, fs.ErrNotExist) {
-				break
-			}
-			if err != nil {
-				return fmt.Errorf("stat %s: %w", d, err)
-			}
-			if fi.IsDir() {
-				continue
-			}
-			if err := a.keep(b.diskPath(d), d); err != nil {
-				return err
-			}
+	// Every parent must be a real directory. Lstat, so a symlinked parent
+	// never leads a write — or a removal — outside the project directory.
+	parts := strings.Split(p, "/")
+	for i := 1; i < len(parts); i++ {
+		d := strings.Join(parts[:i], "/")
+		fi, err := os.Lstat(b.diskPath(d))
+		if errors.Is(err, fs.ErrNotExist) {
 			break
 		}
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", d, err)
+		}
+		if fi.IsDir() {
+			continue
+		}
+		if want == nil {
+			return nil // the tracked file is not there to remove
+		}
+		// Not tracked (a tracked one was deleted above, as the new tree
+		// cannot hold it).
+		if err := b.obstruction(d, false, a); err != nil {
+			return err
+		}
+		break
 	}
 
-	// Move whatever is at p out of the project tree, then judge it there:
-	// once moved, the app can no longer change it under us.
-	moved, err := b.moveToTmp(target)
-	if err != nil {
-		return err
-	}
-	if moved != "" {
-		fi, err := os.Lstat(moved)
-		if err != nil {
-			return fmt.Errorf("stat %s: %w", p, err)
+	var tmp string
+	if want != nil {
+		var err error
+		if tmp, err = b.writeTmp(p, *want); err != nil {
+			return err
 		}
-		expected := false
-		if !fi.IsDir() {
-			if expected, err = b.holdsEither(moved, old, want); err != nil {
-				return err
-			}
+		defer func() { _ = os.Remove(tmp) }() // a no-op once placed
+	}
+
+	fi, err := os.Lstat(target)
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+	case err != nil:
+		return fmt.Errorf("stat %s: %w", p, err)
+	case old == nil || fi.IsDir():
+		// Untracked: a file the app created, ignored content, or what is
+		// left in a directory that becomes a file.
+		if err := b.obstruction(p, fi.IsDir(), a); err != nil {
+			return err
+		}
+	default:
+		// The tracked file: move it into the preserved directory and judge
+		// it there, where the app can no longer change it.
+		moved, err := a.move(target, p)
+		if err != nil {
+			return err
+		}
+		expected, err := b.holdsEither(moved, old, want)
+		if err != nil {
+			return err // the file stays preserved
 		}
 		switch {
 		case expected:
-			if err := os.Remove(moved); err != nil {
-				return fmt.Errorf("remove old %s: %w", p, err)
-			}
-		case fi.IsDir() && !holdsFiles(moved):
-			_ = os.RemoveAll(moved) // only empty directories left
-		case old != nil && b.writer && !fi.IsDir():
-			// A tracked file edited since the check: put it back and stop;
-			// the next tick commits the edit.
-			if err := placeNoReplace(moved, target); err != nil {
-				if kerr := a.keep(moved, p); kerr != nil {
-					return kerr
-				}
+			a.discard(moved, p)
+		case b.writer:
+			// Edited since the check: put it back and stop; the next tick
+			// commits the edit. If it cannot go back it stays preserved.
+			if err := placeNoReplace(moved, target); err == nil {
+				a.discard("", p)
 			}
 			return errWorktreeChanged{path: p}
-		default:
-			// Ignored or untracked content, a directory's leftovers, or a
-			// reader's own edit.
-			if err := a.keep(moved, p); err != nil {
-				return err
-			}
 		}
+		// A reader's own edit: stays preserved.
 	}
 
 	if want == nil {
@@ -827,12 +885,7 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return fmt.Errorf("mkdir for %s: %w", p, err)
 	}
-	tmp, err := b.writeTmp(p, *want)
-	if err != nil {
-		return err
-	}
 	if err := placeNoReplace(tmp, target); err != nil {
-		_ = os.Remove(tmp)
 		if errors.Is(err, fs.ErrExist) {
 			return errWorktreeChanged{path: p} // the app created p just now
 		}
@@ -841,20 +894,124 @@ func (b *gitBackend) replacePath(p string, from flatTree, want *treeEntry, a *as
 	return nil
 }
 
-// moveToTmp renames whatever is at abs into the checkout temp directory and
-// returns its new path, or "" when nothing is there.
-func (b *gitBackend) moveToTmp(abs string) (string, error) {
-	dest := filepath.Join(b.cfg.ProjectDir, git.GitDirName, checkoutTmpDir,
-		fmt.Sprintf("old-%d", time.Now().UnixNano()))
-	err := os.Rename(abs, dest)
-	switch {
-	case err == nil:
-		return dest, nil
-	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-		return "", nil
-	default:
-		return "", fmt.Errorf("move %s out of the way: %w", abs, err)
+// obstruction handles untracked content at p that the new tree needs the
+// space of. Empty directories are removed. Ignored content, and anything on
+// a reader, is moved aside. A writer stops on anything else
+// (errWorktreeChanged): that is a file the app created after the sync
+// committed, and the next tick commits it, so it goes through the conflict
+// rule and reaches a branch instead of sitting unseen in .git.
+func (b *gitBackend) obstruction(p string, isDir bool, a *aside) error {
+	abs := b.diskPath(p)
+	if isDir && !holdsFiles(abs) {
+		if err := os.RemoveAll(abs); err != nil {
+			return fmt.Errorf("remove empty %s: %w", p, err)
+		}
+		return nil
 	}
+	if b.writer {
+		ignored, err := b.allIgnored(p, isDir)
+		if err != nil {
+			return err
+		}
+		if !ignored {
+			return errWorktreeChanged{path: p}
+		}
+	}
+	_, err := a.move(abs, p)
+	return err
+}
+
+// allIgnored says whether p — every file in it, for a directory — is
+// ignored by the project's .gitignore files, evaluated per directory as git
+// does (a file below an excluded directory is ignored whatever else says).
+func (b *gitBackend) allIgnored(p string, isDir bool) (bool, error) {
+	scopes := map[string]*gitignore.Scope{}
+	ignored := func(rel string, dir bool) (bool, error) {
+		parts := strings.Split(rel, "/")
+		scope, err := b.ignoreScope(parts[:len(parts)-1], scopes)
+		if err != nil {
+			return false, err
+		}
+		return scope.Match(parts, dir), nil
+	}
+	if !isDir {
+		return ignored(p, false)
+	}
+	all := true
+	err := filepath.WalkDir(b.diskPath(p), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(b.cfg.ProjectDir, path)
+		if err != nil {
+			return err
+		}
+		ok, err := ignored(filepath.ToSlash(rel), d.IsDir())
+		if err != nil {
+			return err
+		}
+		switch {
+		case ok && d.IsDir():
+			return filepath.SkipDir
+		case !ok && !d.IsDir():
+			all = false
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("scan %s: %w", p, err)
+	}
+	return all, nil
+}
+
+// ignoreScope returns the gitignore scope of the directory dir (path
+// components from the project root), reading each .gitignore on the way.
+func (b *gitBackend) ignoreScope(dir []string, cache map[string]*gitignore.Scope) (*gitignore.Scope, error) {
+	key := strings.Join(dir, "/")
+	if s, ok := cache[key]; ok {
+		return s, nil
+	}
+	var s *gitignore.Scope
+	if len(dir) == 0 {
+		root, err := b.readGitignore(nil)
+		if err != nil {
+			return nil, err
+		}
+		s = gitignore.NewScope(root)
+	} else {
+		parent, err := b.ignoreScope(dir[:len(dir)-1], cache)
+		if err != nil {
+			return nil, err
+		}
+		if s, err = parent.Descend(dir, func() ([]gitignore.Pattern, error) {
+			return b.readGitignore(dir)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	cache[key] = s
+	return s, nil
+}
+
+// readGitignore parses <dir>/.gitignore; no file means no patterns.
+func (b *gitBackend) readGitignore(dir []string) ([]gitignore.Pattern, error) {
+	data, err := os.ReadFile(filepath.Join(b.diskPath(strings.Join(dir, "/")), ".gitignore"))
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read .gitignore: %w", err)
+	}
+	var ps []gitignore.Pattern
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		ps = append(ps, gitignore.ParsePattern(line, dir))
+	}
+	return ps, nil
 }
 
 // placeNoReplace moves src to dst unless dst exists (fs.ErrExist). A hard
@@ -1049,7 +1206,24 @@ func (b *gitBackend) recordPreserved(a *aside) {
 	b.stateMu.Unlock()
 }
 
-// cleanTmp removes the checkout temp directory a killed process may have left.
+// expectRef re-reads a ref after the sidecar moved it. go-git's ref writer
+// drops the error of its final Close, which is where openRepo's wrapper
+// fsyncs and renames; this is how such a failure still surfaces.
+func (b *gitBackend) expectRef(name plumbing.ReferenceName, want plumbing.Hash) error {
+	ref, err := b.repo.Reference(name, true)
+	if err != nil {
+		return fmt.Errorf("re-read %s: %w", name, err)
+	}
+	if ref.Hash() != want {
+		return fmt.Errorf("%s is at %s after moving it to %s: the ref write did not land", name, ref.Hash(), want)
+	}
+	return nil
+}
+
+// cleanTmp removes the checkout temp directory a killed process may have
+// left. It only ever holds files the sidecar wrote itself (new versions,
+// index and ref temp files); what a checkout moves out of the way goes
+// straight to the preserved directory.
 func (b *gitBackend) cleanTmp() {
 	_ = os.RemoveAll(filepath.Join(b.cfg.ProjectDir, git.GitDirName, checkoutTmpDir))
 }

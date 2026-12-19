@@ -60,8 +60,16 @@ func openRepo(dir string) (*git.Repository, error) {
 		}
 		return nil, err
 	}
-	storage := filesystem.NewStorage(atomicIndexFS{dot}, cache.NewObjectLRUDefault())
-	return git.Open(storage, osfs.New(abs, osfs.WithBoundOS()))
+	opts := &repoOpts{}
+	storage := filesystem.NewStorage(atomicIndexFS{Filesystem: dot, opts: opts}, cache.NewObjectLRUDefault())
+	repo, err := git.Open(storage, osfs.New(abs, osfs.WithBoundOS()))
+	if err != nil {
+		return nil, err
+	}
+	if cfg, err := repo.Config(); err == nil {
+		opts.skipHash = cfg.Raw.Section("index").Option("skipHash") == "true"
+	}
+	return repo, nil
 }
 
 // atomicIndexFS hands go-git a temp file when it creates the index or a ref
@@ -73,7 +81,14 @@ func openRepo(dir string) (*git.Repository, error) {
 // Create. The compare-and-swap go-git then does is a read before the write
 // instead of under a file lock — the sidecar is the only go-git writer of
 // this repository and serializes its own writes (busyMu).
-type atomicIndexFS struct{ billy.Filesystem }
+type atomicIndexFS struct {
+	billy.Filesystem
+	opts *repoOpts
+}
+
+// repoOpts carries repository config the wrapper needs, read once the
+// repository is open.
+type repoOpts struct{ skipHash bool }
 
 func (f atomicIndexFS) Create(name string) (billy.File, error) {
 	clean := path.Clean(filepath.ToSlash(name))
@@ -143,7 +158,7 @@ func (r *renameOnClose) Close() error {
 		err = cerr
 	}
 	if err == nil && r.isIndex {
-		err = verifyIndexFile(r.fs, tmp)
+		err = verifyIndexFile(r.fs, tmp, r.fs.opts.skipHash)
 	}
 	if err == nil {
 		// billy creates temp files 0600; git writes these 0644, and the app
@@ -162,7 +177,7 @@ func (r *renameOnClose) Close() error {
 
 // verifyIndexFile checks the "DIRC" signature and the trailing checksum
 // (SHA-1, or SHA-256 in a sha256 repository) over the rest of the file.
-func verifyIndexFile(fsys billy.Filesystem, name string) error {
+func verifyIndexFile(fsys billy.Filesystem, name string, skipHash bool) error {
 	f, err := fsys.Open(name)
 	if err != nil {
 		return err
@@ -174,6 +189,14 @@ func verifyIndexFile(fsys billy.Filesystem, name string) error {
 	}
 	if len(data) < 12 || string(data[:4]) != "DIRC" {
 		return errors.New("incomplete index: bad header")
+	}
+	// With index.skipHash=true the trailer is all zeros by design; only
+	// then is a zero trailer accepted (a truncated index can end in zero
+	// padding).
+	if skipHash {
+		if n := len(data) - sha1.Size; n >= 12 && bytes.Equal(data[n:], make([]byte, sha1.Size)) {
+			return nil
+		}
 	}
 	if n := len(data) - sha1.Size; n >= 12 {
 		if sum := sha1.Sum(data[:n]); bytes.Equal(sum[:], data[n:]) {

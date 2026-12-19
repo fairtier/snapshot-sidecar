@@ -3,10 +3,13 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -409,7 +412,7 @@ func TestSyncDirectoryBecomesFileWithLeftovers(t *testing.T) {
 	w.push()
 
 	if got := mustSync(t, b); got != "pulled" {
-		t.Fatalf("sync result = %q, want pulled", got)
+		t.Fatalf("sync result = %q, want pulled (lastError %q)", got, b.state.LastError)
 	}
 	if got := readFile(t, dir, "a"); got != "a file now\n" {
 		t.Errorf("a = %q", got)
@@ -896,7 +899,7 @@ func TestIndexWriteIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fsys := atomicIndexFS{osfs.New(filepath.Join(dir, ".git"), osfs.WithBoundOS())}
+	fsys := atomicIndexFS{Filesystem: osfs.New(filepath.Join(dir, ".git"), osfs.WithBoundOS()), opts: &repoOpts{}}
 
 	// A truncated index (a failed encode still gets closed) is discarded.
 	f, err := fsys.Create("index")
@@ -929,10 +932,171 @@ func TestIndexWriteIsAtomic(t *testing.T) {
 	if fi.Mode().Perm() != 0o644 {
 		t.Errorf("index mode = %v, want 0644", fi.Mode().Perm())
 	}
-	if err := verifyIndexFile(fsys, "index"); err != nil {
+	if err := verifyIndexFile(fsys, "index", false); err != nil {
 		t.Errorf("index after save: %v", err)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(dir, ".git", checkoutTmpDir)); len(entries) != 0 {
 		t.Errorf("temp files left: %v", entries)
+	}
+}
+
+// If an obstruction cannot be moved aside, it stays where it is — across a
+// restart too (the temp directory, cleaned at start, never holds it).
+func TestObstructionThatCannotBeMovedStaysInPlace(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, testCfg(dir, remote))
+	writeFile(t, dir, "rill.yaml", "platform copy\n")
+	// Make the preserved directory impossible to create.
+	if err := os.WriteFile(filepath.Join(dir, ".git", preservedDir), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := newWriter(t, remote)
+	commitForced(t, w, "rill.yaml", "committed through the API\n")
+
+	if got := mustSync(t, b); got != "blocked" {
+		t.Fatalf("sync result = %q, want blocked", got)
+	}
+	if got := readFile(t, dir, "rill.yaml"); got != "platform copy\n" {
+		t.Fatalf("rill.yaml = %q, want it untouched", got)
+	}
+	mustBackend(t, testCfg(dir, remote)) // a restart
+	if got := readFile(t, dir, "rill.yaml"); got != "platform copy\n" {
+		t.Errorf("rill.yaml after restart = %q", got)
+	}
+}
+
+// A writer does not hide a new, non-ignored file in .git: it stops, so the
+// next tick commits the file and the conflict rule puts it on a branch.
+func TestWriterStopsOnUntrackedFileInTheWay(t *testing.T) {
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	writeFile(t, dir, "new.yaml", "created in the app\n")
+
+	err := b.checkout(flatTree{}, flatTree{"new.yaml": blobEntry(t, b, "from the remote\n")}, b.newAside())
+	var changed errWorktreeChanged
+	if !errors.As(err, &changed) || changed.path != "new.yaml" {
+		t.Fatalf("checkout err = %v, want errWorktreeChanged{new.yaml}", err)
+	}
+	if got := readFile(t, dir, "new.yaml"); got != "created in the app\n" {
+		t.Errorf("new.yaml = %q", got)
+	}
+
+	// Through a full sync it ends as a conflict, with the app's file on the
+	// conflict branch.
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"new.yaml": "from the remote\n"}, "remote adds new.yaml")
+	w.push()
+	if got := mustSync(t, b); got != "conflict" {
+		t.Fatalf("sync result = %q, want conflict", got)
+	}
+	b.stateMu.Lock()
+	c := b.state.LastConflict
+	b.stateMu.Unlock()
+	if got := readRemoteFile(t, remote, c.Branch, "new.yaml"); got != "created in the app\n" {
+		t.Errorf("new.yaml on %s = %q", c.Branch, got)
+	}
+}
+
+// Removing a tracked file never follows a parent the app replaced with a
+// symlink out of the project.
+func TestDeletionDoesNotFollowSymlinkedParent(t *testing.T) {
+	remote, _ := seededRemote(t)
+	w := newWriter(t, remote)
+	w.commitFiles(map[string]string{"a/b.yaml": "b\n"}, "a/b")
+	w.push()
+	dir := t.TempDir()
+	b := mustBackend(t, testCfg(dir, remote))
+
+	outside := t.TempDir()
+	writeFile(t, outside, "b.yaml", "b\n") // same content as the tracked file
+	if err := os.RemoveAll(filepath.Join(dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	wt, err := w.repo.Worktree()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.Remove("a/b.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	w.commitFiles(map[string]string{"c.yaml": "c\n"}, "drop a/b")
+	w.push()
+
+	if got := mustSync(t, b); got != "pulled" {
+		t.Fatalf("sync result = %q, want pulled (lastError %q)", got, b.state.LastError)
+	}
+	if got := readFile(t, dir, "c.yaml"); got != "c\n" {
+		t.Errorf("c.yaml = %q", got)
+	}
+	if got := readFile(t, outside, "b.yaml"); got != "b\n" {
+		t.Errorf("file outside the project = %q, want it untouched", got)
+	}
+}
+
+// Against the real git binary: `git status`, `git rev-parse HEAD` and
+// `git log` run continuously on the same .git while the sidecar syncs and
+// saves; neither side may see a broken repository.
+func TestConcurrentGitCLI(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git binary")
+	}
+	remote, _ := seededRemote(t)
+	dir := t.TempDir()
+	b := mustBackend(t, writerCfg(dir, remote))
+	w := newWriter(t, remote)
+
+	var stop atomic.Bool
+	var cliErrs atomic.Int64
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for !stop.Load() {
+			for _, args := range [][]string{{"status", "--porcelain"}, {"rev-parse", "HEAD"}, {"log", "-1", "--oneline"}} {
+				if out, err := exec.Command(gitBin, append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+					cliErrs.Add(1)
+					t.Logf("git %v: %v %s", args, err, out)
+				}
+			}
+		}
+	}()
+	for i := range 15 {
+		writeFile(t, dir, fmt.Sprintf("app/%d.yaml", i%4), fmt.Sprintf("app %d\n", i))
+		if i%3 == 0 {
+			writeFile(t, dir, "shared.yaml", fmt.Sprintf("app %d\n", i))
+		}
+		w.commitFiles(map[string]string{
+			fmt.Sprintf("console/%d.yaml", i%3): fmt.Sprintf("c %d\n", i),
+			"shared.yaml":                       fmt.Sprintf("console %d\n", i),
+		}, "console")
+		w.push()
+		if err := b.syncOnce(t.Context()); err != nil {
+			t.Fatalf("sync %d: %v", i, err)
+		}
+		if i%5 == 0 {
+			trigger(t, b)
+		}
+		wt, err := w.repo.Worktree()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wt.Pull(&git.PullOptions{}); err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+			t.Fatalf("writer pull: %v", err)
+		}
+	}
+	stop.Store(true)
+	<-done
+	if n := cliErrs.Load(); n > 0 {
+		t.Errorf("git CLI failed %d times", n)
+	}
+	for _, d := range []string{dir, remote} {
+		if out, err := exec.Command(gitBin, "-C", d, "fsck", "--strict", "--no-dangling").CombinedOutput(); err != nil {
+			t.Errorf("git fsck %s: %v %s", d, err, out)
+		}
 	}
 }

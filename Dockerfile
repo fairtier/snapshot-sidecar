@@ -1,13 +1,15 @@
 ############################
-# STEP 0 build arguments
+# STEP 0 Go toolchain
 ############################
+# Written literally in the builder FROM below, not held in an ARG: Dependabot's
+# docker ecosystem cannot bump a version interpolated from a build argument.
 # Minor version on purpose, not a full patch pin: the image is only rebuilt on
 # a release tag, so `1.27` resolves to the newest 1.27.x at build time rather
 # than to whatever was current when someone last edited this line. Dependabot
-# does not resolve an ARG-interpolated FROM, so move it by hand, with the `go`
-# directive in go.mod.
-ARG GO_VERSION=1.27
-ARG BASE_VARIANT=trixie
+# keeps the precision, so it proposes the next minor (`1.28-trixie`), not each
+# patch. The `go` directive in go.mod is a floor and must stay at or below what
+# this tag resolves to; Dependabot's gomod ecosystem does not move it, so raise
+# it by hand when a minor bump needs the newer language version.
 
 ############################
 # STEP 1 build the binary
@@ -16,7 +18,7 @@ ARG BASE_VARIANT=trixie
 # sets GOARCH explicitly, so Go cross-compiles the arm64 binary natively on the
 # amd64 runner. Without this, buildx runs this whole stage under QEMU for the
 # arm64 leg and the release takes ~10 minutes instead of ~2.
-FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-${BASE_VARIANT} AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie AS builder
 
 WORKDIR /app
 

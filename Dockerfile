@@ -9,7 +9,8 @@
 # keeps the precision, so it proposes the next minor (`1.28-trixie`), not each
 # patch. The `go` directive in go.mod is a floor and must stay at or below what
 # this tag resolves to; Dependabot's gomod ecosystem does not move it, so raise
-# it by hand when a minor bump needs the newer language version.
+# it by hand when a minor bump needs the newer language version (the Lint job
+# fails if it is ever above the tag's minor).
 
 ############################
 # STEP 1 build the binary

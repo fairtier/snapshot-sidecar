@@ -20,7 +20,11 @@ jobs:
           tag=$(sed -nE 's/^FROM .*golang:([0-9.]+)-.*/\1/p' Dockerfile)
           floor=$(sed -nE 's/^go ([0-9]+\.[0-9]+).*$/\1/p' go.mod)
           echo "Dockerfile golang:$tag, go.mod go minor $floor"
-          if [ -z "$tag" ] || [ "$(printf '%s\n' "$floor" "$tag" | sort -V | tail -1)" != "$tag" ]; then
+          if [ -z "$tag" ] || [ -z "$floor" ]; then
+            echo "::error::could not read the golang tag from Dockerfile or the go line from go.mod"
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$floor" "$tag" | sort -V | tail -1)" != "$tag" ]; then
             echo "::error file=go.mod::go $floor is above golang:$tag in the Dockerfile"
             exit 1
           fi

@@ -16,8 +16,9 @@ jobs:
       # toolchain line if there is one, else the go line), so CI builds and
       # tests with it. The Dockerfile pins only a Go minor (golang:1.27-...),
       # which resolves to the newest patch at build time; that minor must be
-      # go.mod's. Dependabot bumps the FROM and never go.mod, so its next-minor
-      # PR stays red until go.mod moves with it and CI tests what ships.
+      # go.mod's. Dependabot bumps the FROM and never go.mod's `go` line, so
+      # its next-minor PR stays red until go.mod moves with it and CI tests
+      # the minor that ships.
       - name: Dockerfile Go minor matches go.mod
         run: |
           tag=$(sed -nE 's/^FROM .*golang:([0-9.]+)-.*/\1/p' Dockerfile)

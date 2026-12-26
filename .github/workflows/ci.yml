@@ -12,20 +12,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The Dockerfile pins a Go minor (golang:1.27-...), which resolves to the
-      # newest patch at build time. go.mod's `go` line is a floor: its minor
-      # must not be above the image's, or the build cannot satisfy it.
-      - name: Dockerfile Go is at or above go.mod's go line
+      # go.mod is the one source of the Go version: setup-go reads it (its
+      # toolchain line if there is one, else the go line), so CI builds and
+      # tests with it. The Dockerfile pins only a Go minor (golang:1.27-...),
+      # which resolves to the newest patch at build time; that minor must be
+      # go.mod's. Dependabot bumps the FROM and never go.mod, so its next-minor
+      # PR stays red until go.mod moves with it and CI tests what ships.
+      - name: Dockerfile Go minor matches go.mod
         run: |
           tag=$(sed -nE 's/^FROM .*golang:([0-9.]+)-.*/\1/p' Dockerfile)
-          floor=$(sed -nE 's/^go ([0-9]+\.[0-9]+).*$/\1/p' go.mod)
-          echo "Dockerfile golang:$tag, go.mod go minor $floor"
-          if [ -z "$tag" ] || [ -z "$floor" ]; then
-            echo "::error::could not read the golang tag from Dockerfile or the go line from go.mod"
+          want=$(sed -nE 's/^toolchain go([0-9]+\.[0-9]+).*$/\1/p' go.mod)
+          [ -n "$want" ] || want=$(sed -nE 's/^go ([0-9]+\.[0-9]+).*$/\1/p' go.mod)
+          echo "Dockerfile golang:$tag, go.mod Go minor $want"
+          if [ -z "$tag" ] || [ -z "$want" ]; then
+            echo "::error::could not read the golang tag from Dockerfile or the Go version from go.mod"
             exit 1
           fi
-          if [ "$(printf '%s\n' "$floor" "$tag" | sort -V | tail -1)" != "$tag" ]; then
-            echo "::error file=go.mod::go $floor is above golang:$tag in the Dockerfile"
+          if [ "$tag" != "$want" ]; then
+            echo "::error file=Dockerfile::golang:$tag must be go.mod's Go minor $want; move them in one PR"
             exit 1
           fi
 
@@ -41,9 +45,9 @@ jobs:
         with:
           # Pinned rather than floating on latest: the config enables the
           # gofumpt formatter, and a linter bump can add formatting rules that
-          # turn an unrelated PR red. It is also a hard floor — golangci-lint
-          # refuses to run when the Go it was built with is below the module's
-          # `go` directive, so a 1.27 go.mod needs a 1.27-built linter.
+          # turn an unrelated PR red. It is also a hard floor — a golangci-lint
+          # built with a Go below the module's `go` directive refuses to load the
+          # config and the job fails. Bump this with go.mod's Go minor.
           version: v2.16.0
           args: --timeout=5m
 

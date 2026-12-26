@@ -16,21 +16,26 @@ jobs:
       # toolchain line if there is one, else the go line), so CI builds and
       # tests with it. The Dockerfile pins only a Go minor (golang:1.27-...),
       # which resolves to the newest patch at build time; that minor must be
-      # go.mod's. Dependabot bumps the FROM and never go.mod's `go` line, so
+      # go.mod's. Dependabot bumps the FROM and never go.mod's Go version, so
       # its next-minor PR stays red until go.mod moves with it and CI tests
-      # the minor that ships.
+      # the minor that ships. A golang FROM without an X.Y tag fails too.
       - name: Dockerfile Go minor matches go.mod
         run: |
-          tag=$(sed -nE 's/^FROM .*golang:([0-9.]+)-.*/\1/p' Dockerfile)
+          froms=$(grep -E '^FROM .*golang' Dockerfile || true)
+          tag=$(printf '%s\n' "$froms" | sed -nE 's/^FROM .*golang:([0-9.]+)([-@ ].*)?$/\1/p' | sort -u)
           want=$(sed -nE 's/^toolchain go([0-9]+\.[0-9]+).*$/\1/p' go.mod)
           [ -n "$want" ] || want=$(sed -nE 's/^go ([0-9]+\.[0-9]+).*$/\1/p' go.mod)
-          echo "Dockerfile golang:$tag, go.mod Go minor $want"
-          if [ -z "$tag" ] || [ -z "$want" ]; then
-            echo "::error::could not read the golang tag from Dockerfile or the Go version from go.mod"
+          echo "Dockerfile golang:$(echo $tag), go.mod Go minor $want"
+          if [ -z "$froms" ] || [ -z "$want" ]; then
+            echo "::error::could not read a golang FROM from Dockerfile or the Go version from go.mod"
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$froms" | wc -l)" -ne "$(printf '%s\n' "$froms" | sed -nE 's/^FROM .*golang:([0-9.]+)([-@ ].*)?$/\1/p' | grep -c .)" ]; then
+            echo "::error file=Dockerfile::every golang FROM needs a golang:X.Y tag; one has none"
             exit 1
           fi
           if [ "$tag" != "$want" ]; then
-            echo "::error file=Dockerfile::golang:$tag must be go.mod's Go minor $want; move them in one PR"
+            echo "::error file=Dockerfile::golang:$(echo $tag) must be go.mod's Go minor $want; move them in one PR"
             exit 1
           fi
 

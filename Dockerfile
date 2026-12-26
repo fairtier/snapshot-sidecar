@@ -7,10 +7,10 @@
 # a release tag, so `1.27` resolves to the newest 1.27.x at build time rather
 # than to whatever was current when someone last edited this line. Dependabot
 # keeps the precision, so it proposes the next minor (`1.28-trixie`), not each
-# patch. go.mod holds the Go version CI builds and tests with, and this minor
-# must be go.mod's: Dependabot's gomod ecosystem does not move it, so finish a
-# next-minor PR by raising go.mod's `go` line in the same PR (the Lint job
-# fails until the two agree).
+# patch. go.mod holds the Go version CI builds and tests with (its `toolchain`
+# line if it has one, else its `go` line), and this minor must be that one's:
+# Dependabot's gomod ecosystem does not move it, so finish a next-minor PR by
+# raising that line in the same PR (the Lint job fails until the two agree).
 
 ############################
 # STEP 1 build the binary

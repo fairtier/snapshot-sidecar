@@ -217,7 +217,7 @@ func TestAdoptEmptyRemote(t *testing.T) {
 }
 
 func TestAdoptSeededRemoteOverExistingFiles(t *testing.T) {
-	// The fokume migration case: PVC holds ConfigMap-copied platform files
+	// The migration case: a PVC holds ConfigMap-copied platform files
 	// and scratch — all matched by the seeded .gitignore.
 	remote, seedHead := seededRemote(t)
 	dir := t.TempDir()
